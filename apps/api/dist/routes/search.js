@@ -1,0 +1,50 @@
+import { randomUUID } from "crypto";
+import express from "express";
+import { zeptoSearchProducts } from "../connectors/zepto.js";
+import { resolveLocationForCompare } from "../lib/compareLocation.js";
+const router = express.Router();
+router.post("/products", async (req, res) => {
+    const body = (req.body ?? {});
+    const query = typeof body.query === "string" ? body.query.trim() : "";
+    const platform = typeof body.platform === "string" ? body.platform.trim() : "zepto";
+    const maxRaw = body.max;
+    const max = typeof maxRaw === "number" && Number.isFinite(maxRaw) && maxRaw > 0
+        ? Math.min(96, Math.floor(maxRaw))
+        : 48;
+    if (!query) {
+        res.status(400).json({ error: "Provide a non-empty search query." });
+        return;
+    }
+    if (platform !== "zepto") {
+        res.status(400).json({ error: "Only platform=zepto is supported for search." });
+        return;
+    }
+    const resolved = await resolveLocationForCompare(body.location);
+    if (!resolved.ok) {
+        res.status(resolved.status).json({ error: resolved.error });
+        return;
+    }
+    const clientRaw = body.clientDeviceId;
+    const clientDeviceId = typeof clientRaw === "string" && clientRaw.trim().length > 0
+        ? clientRaw.trim()
+        : randomUUID();
+    const compareContext = {
+        location: resolved.location,
+        clientDeviceId
+    };
+    try {
+        const products = await zeptoSearchProducts(compareContext, query, max);
+        const payload = {
+            platform: "zepto",
+            query,
+            products,
+            generatedAt: new Date().toISOString()
+        };
+        res.json(payload);
+    }
+    catch (error) {
+        const message = error instanceof Error ? error.message : "Zepto search failed";
+        res.status(502).json({ error: message });
+    }
+});
+export default router;

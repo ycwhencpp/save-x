@@ -1,0 +1,146 @@
+{
+  "info": {
+    "_postman_id": "a1b2c3d4-quickiest-bff",
+    "name": "Quickiest — platform BFF (compare connectors)",
+    "description": "Backend JSON calls used by `apps/api/src/connectors/*` (values are **hardcoded in TypeScript** — no `.env`). Update `zepto.ts`, `blinkit.ts`, etc. when tokens expire.\n\nHandoff URLs (`buildSearchUrl`) are browser-only and differ from these BFF URLs.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "Zepto",
+      "item": [
+        {
+          "name": "LMS get_page (resolve store)",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "accept", "value": "application/json" },
+              { "key": "user-agent", "value": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15" },
+              { "key": "origin", "value": "https://www.zepto.com" },
+              { "key": "device_id", "value": "04bb3342-b6d6-4664-97e3-4c1c13df2c23" },
+              { "key": "session_id", "value": "c0c90f47-5513-46f5-a04e-67268a7425dd" }
+            ],
+            "url": "https://bff-gateway.zepto.com/lms/api/v2/get_page?latitude=12.955105999999999&longitude=77.6593211&page_type=HOME&version=v2&layout_id=32704&tab_id=4526&show_new_eta_banner=true&page_size=10&enforce_platform_type=WEB",
+            "description": "GET — no JSON body."
+          }
+        },
+        {
+          "name": "user-search v3 (price compare)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "accept", "value": "application/json, text/plain, */*" },
+              { "key": "content-type", "value": "application/json" },
+              { "key": "origin", "value": "https://www.zepto.com" },
+              { "key": "referer", "value": "https://www.zepto.com/" },
+              { "key": "platform", "value": "WEB" },
+              { "key": "tenant", "value": "ZEPTO" },
+              { "key": "device_id", "value": "04bb3342-b6d6-4664-97e3-4c1c13df2c23" },
+              { "key": "session_id", "value": "c0c90f47-5513-46f5-a04e-67268a7425dd" },
+              { "key": "store_id", "value": "b4dc8d65-ed2e-4142-81b6-373982b13500" },
+              { "key": "store_ids", "value": "b4dc8d65-ed2e-4142-81b6-373982b13500,0059ff6a-7eb0-477a-a7f5-69256f2c444b" },
+              { "key": "store_etas", "value": "{\"b4dc8d65-ed2e-4142-81b6-373982b13500\":-1,\"0059ff6a-7eb0-477a-a7f5-69256f2c444b\":-1}" },
+              { "key": "cookie", "value": "_fbp=fb.1.1776588650451.531901886632840469" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"milk\",\n  \"pageNumber\": 0,\n  \"mode\": \"SHOW_ALL_RESULTS\",\n  \"userSessionId\": \"d6c36068-434f-4c21-8724-2f6b15b9d29c\"\n}"
+            },
+            "url": "https://bff-gateway.zepto.com/user-search-service/api/v3/search",
+            "description": "POST JSON. Full signing headers live in `connectors/zepto.ts` (compatible_components, request-signature, xsrf, …)."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Blinkit",
+      "item": [
+        {
+          "name": "layout search (price compare)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "accept", "value": "*/*" },
+              { "key": "content-type", "value": "application/json" },
+              { "key": "origin", "value": "https://blinkit.com" },
+              { "key": "referer", "value": "https://blinkit.com/s/?q=milk" },
+              { "key": "auth_key", "value": "c761ec3633c22afad934fb17a66385c1c06c5472b4898b866b7306186d0bb477" },
+              { "key": "device_id", "value": "9740169a532cc3ef" },
+              { "key": "lat", "value": "12.955105999999999" },
+              { "key": "lon", "value": "77.6593211" },
+              { "key": "session_uuid", "value": "312e3cdf-52a1-475f-b937-a9cb8db064ba" },
+              { "key": "app_client", "value": "consumer_web" },
+              { "key": "app_version", "value": "1010101010" },
+              { "key": "web_app_version", "value": "1008010016" },
+              { "key": "rn_bundle_version", "value": "1009003012" },
+              { "key": "access_token", "value": "null" },
+              { "key": "cookie", "value": "gr_1_deviceId=16bb8ec6-fbe4-4d15-b8f5-7338ce39b9c3; city=Dallas; gr_1_lat=12.955105999999999; gr_1_lon=77.6593211; gr_1_locality=Bengaluru; gr_1_landmark=Bengaluru%2C%20Karnataka%20560017%2C%20India; __cf_bm=4uMvTpDuu2eEREVPx8okL8SHlsSCIlGLpaRCxeaMShM-1776589602-1.0.1.1-mH3o_y8K.xtH49kcV2uJSswKeSHkoMw5GDNzkN5uyaoeEhn5DWl5MZFeIpiZeFT8HCrPdG1bVe3uT7gQDzT1bBgUFmB_GAXa9QWiDmrqTBY; _cfuvid=RPWqKKP5SAChL0OZ4nvYm3e3z389_y0SKWoq8Bp3wxo-1776589607662-0.0.1.1-604800000" }
+            ],
+            "body": { "mode": "raw", "raw": "" },
+            "url": "https://blinkit.com/v1/layout/search?offset=0&limit=12&actual_query=milk&q=milk&search_count=83&search_method=basic&search_type=auto_suggest&page_index=0&total_entities_processed=1&total_pagination_items=83",
+            "description": "POST empty body; params on query string. Cookie matches `blinkit.ts`."
+          }
+        }
+      ]
+    },
+    {
+      "name": "BigBasket (bbnow)",
+      "item": [
+        {
+          "name": "listing-svc products",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "accept", "value": "application/json" },
+              { "key": "referer", "value": "https://www.bigbasket.com/" }
+            ],
+            "url": "https://www.bigbasket.com/listing-svc/v2/products?type=ps&slug=milk&page=1&bucket_id=8",
+            "description": "GET — connector bootstraps cookie from homepage at runtime."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Flipkart Minutes",
+      "item": [
+        {
+          "name": "api 4 page fetch (search)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "accept", "value": "*/*" },
+              { "key": "content-type", "value": "application/json" },
+              { "key": "origin", "value": "https://www.flipkart.com" },
+              { "key": "referer", "value": "https://www.flipkart.com/" },
+              { "key": "flipkart_secure", "value": "true" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"pageUri\": \"/hyperlocal/pr/search?q=milk&as=on&as-show=on&marketplace=HYPERLOCAL&sid=search.flipkart.com&isSearchQuery=true\",\n  \"pageContext\": {\n    \"trackingContext\": { \"context\": { \"eVar51\": \"config\", \"eVar61\": \"search\" } },\n    \"networkSpeed\": 9100\n  },\n  \"requestContext\": { \"type\": \"BROWSE_PAGE\", \"ssid\": \"auidwasbww000000\", \"sqid\": \"jcv63m6icw000000\" },\n  \"locationContext\": { \"pincode\": 560017, \"changed\": false }\n}"
+            },
+            "url": "https://2.rome.api.flipkart.com/api/4/page/fetch?cacheFirst=false",
+            "description": "`flipkartMinutes.ts` uses empty Cookie until you paste a session cookie into the source."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Instamart (Swiggy)",
+      "item": [
+        {
+          "name": "home v2 (no store)",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "accept", "value": "*/*" },
+              { "key": "origin", "value": "https://www.swiggy.com" },
+              { "key": "referer", "value": "https://www.swiggy.com/instamart" }
+            ],
+            "url": "https://www.swiggy.com/api/instamart/home/v2?lat=12.9611&lng=77.6387&pageType=INSTAMART",
+            "description": "Example GET — `instamart.ts` tries multiple URLs; cookie optional in code."
+          }
+        }
+      ]
+    }
+  ]
+}

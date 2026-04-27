@@ -1,0 +1,20 @@
+{
+  "name": "quickiest-commerce",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:web": "npm run -w web dev",
+    "dev:web:fresh": "npm run -w web dev:fresh",
+    "dev:api": "npm run -w apps/api dev",
+    "build": "npm run -w web build && npm run -w apps/api build",
+    "start:api": "npm run -w apps/api start"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": ""
+}

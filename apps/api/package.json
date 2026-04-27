@@ -1,0 +1,30 @@
+{
+  "name": "@quickiest/api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "refresh:instamart": "tsx src/scripts/refreshInstamartSession.ts",
+    "import:swiggy-curl": "tsx src/scripts/importSwiggyCurl.ts",
+    "import:flipkart-curl": "tsx src/scripts/importFlipkartCurl.ts",
+    "import:zepto-curl": "tsx src/scripts/importZeptoCurl.ts",
+    "import:blinkit-curl": "tsx src/scripts/importBlinkitCurl.ts",
+    "test:zepto-blinkit": "tsx src/scripts/testZeptoBlinkitApis.ts"
+  },
+  "dependencies": {
+    "@quickiest/shared": "file:../../packages/shared",
+    "cors": "^2.8.5",
+    "express": "^4.19.2"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^4.17.21",
+    "@types/node": "^20.11.17",
+    "playwright": "^1.44.0",
+    "tsx": "^4.7.1",
+    "typescript": "^5.4.5"
+  }
+}
