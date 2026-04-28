@@ -5,7 +5,11 @@ import { http1Request, type Http1Result } from "./http1Https.js";
 
 const execFileAsync = promisify(execFile);
 
-const allowedHosts = new Set(["blinkit.com", "bff-gateway.zepto.com"]);
+const allowedHosts = new Set([
+  "blinkit.com",
+  "bff-gateway.zepto.com",
+  "www.zepto.com"
+]);
 
 const assertAllowedUrl = (url: string): void => {
   let hostname: string;

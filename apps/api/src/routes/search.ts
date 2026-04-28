@@ -3,7 +3,10 @@ import express from "express";
 
 import type { CompareContext, SearchProductsResponse } from "@quickiest/shared";
 
-import { zeptoSearchProducts } from "../connectors/zepto.js";
+import {
+  zeptoSearchProducts,
+  zeptoSearchProductsTyped
+} from "../connectors/zepto.js";
 import { resolveLocationForCompare } from "../lib/compareLocation.js";
 
 const router = express.Router();
@@ -12,6 +15,8 @@ router.post("/products", async (req, res) => {
   const body = (req.body ?? {}) as Record<string, unknown>;
   const query = typeof body.query === "string" ? body.query.trim() : "";
   const platform = typeof body.platform === "string" ? body.platform.trim() : "zepto";
+  const modeRaw = typeof body.mode === "string" ? body.mode.trim().toLowerCase() : "";
+  const zeptoMode = modeRaw === "typed" ? "typed" : "show_all";
   const maxRaw = body.max;
   const max =
     typeof maxRaw === "number" && Number.isFinite(maxRaw) && maxRaw > 0
@@ -46,7 +51,10 @@ router.post("/products", async (req, res) => {
   };
 
   try {
-    const products = await zeptoSearchProducts(compareContext, query, max);
+    const products =
+      zeptoMode === "typed"
+        ? await zeptoSearchProductsTyped(compareContext, query, max)
+        : await zeptoSearchProducts(compareContext, query, max);
     const payload: SearchProductsResponse = {
       platform: "zepto",
       query,

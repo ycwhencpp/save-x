@@ -15,6 +15,48 @@ const normalizeItems = (items) => items
     note: item.note
 }))
     .filter((item) => item.name.length > 0 && item.quantity > 0);
+/**
+ * Zepto: one connector call with the full cart (each line still priced inside the
+ * connector). Other vendors: one `fetchPrices([item])` per cart line so every
+ * request is scoped to that line’s id / name / quantity only.
+ */
+const fetchPricesPerCartLine = async (connector, items, context) => {
+    if (connector.info.id === "zepto") {
+        return connector.fetchPrices(items, context);
+    }
+    const out = [];
+    for (const item of items) {
+        try {
+            const chunk = await connector.fetchPrices([item], context);
+            const row = chunk[0];
+            if (row) {
+                out.push(row);
+            }
+            else {
+                out.push({
+                    platform: connector.info.id,
+                    available: false,
+                    price: null,
+                    currency: "INR",
+                    productName: item.name,
+                    reason: "Vendor returned no price row for this cart line"
+                });
+            }
+        }
+        catch (error) {
+            const message = error instanceof Error ? error.message : "Vendor price fetch failed";
+            out.push({
+                platform: connector.info.id,
+                available: false,
+                price: null,
+                currency: "INR",
+                productName: item.name,
+                reason: message
+            });
+        }
+    }
+    return out;
+};
 const buildTotals = (platform, prices) => {
     const availablePrices = prices.filter((price) => price.available && price.price !== null);
     /** Sum priced lines only; null when nothing matched (UI shows N/A). */
@@ -63,10 +105,24 @@ router.post("/compare", async (req, res) => {
         clientDeviceId
     };
     const selectedConnectors = resolveConnectors(platforms);
-    const priceEntries = await Promise.all(selectedConnectors.map(async (connector) => [
-        connector.info.id,
-        await connector.fetchPrices(items, compareContext)
-    ]));
+    const priceEntries = await Promise.all(selectedConnectors.map(async (connector) => {
+        try {
+            const list = await fetchPricesPerCartLine(connector, items, compareContext);
+            return [connector.info.id, list];
+        }
+        catch (error) {
+            const message = error instanceof Error ? error.message : "Vendor price fetch failed";
+            const fallback = items.map((item) => ({
+                platform: connector.info.id,
+                available: false,
+                price: null,
+                currency: "INR",
+                productName: item.name,
+                reason: message
+            }));
+            return [connector.info.id, fallback];
+        }
+    }));
     const prices = Object.fromEntries(priceEntries);
     const totals = selectedConnectors.map((connector) => buildTotals(connector.info.id, prices[connector.info.id]));
     const handoff = selectedConnectors.map((connector) => connector.buildHandoffLink(items));

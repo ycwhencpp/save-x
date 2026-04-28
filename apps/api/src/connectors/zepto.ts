@@ -8,100 +8,34 @@ import type {
 } from "@quickiest/shared";
 
 import { http1WithCurlFallback } from "../lib/curlHttp.js";
+import { ZEPTO_TYPED_SEARCH_INTENT_ID } from "../lib/zeptoAutocomplete.js";
+import {
+  assertZeptoPdpPath,
+  fetchZeptoPdpHtml,
+  parseZeptoPdpHtmlPrices,
+  zeptoSeoSlugFromName
+} from "../lib/zeptoPdp.js";
+import {
+  buildZeptoLmsGetPageHeaders,
+  buildZeptoSearchHeadersBase,
+  getZeptoEnv,
+  zeptoFallbackStores,
+  type ZeptoResolvedStores
+} from "../lib/zeptoEnv.js";
 import type { PlatformConnector } from "./types.js";
-import { buildSearchUrl, productNameMatchesSearchQuery } from "./utils.js";
+import {
+  buildSearchUrl,
+  productNameMatchesSearchQuery,
+  scoreCatalogNameVsCartLine,
+  stripCartLineMarketingSuffix
+} from "./utils.js";
 
 const currency = "INR";
-
-type ResolvedZeptoStores = {
-  storeId: string;
-  storeIds: string;
-  storeEtas: string;
-};
 
 /** Zepto BFF search (v3). */
 const searchUrl =
   "https://bff-gateway.zepto.com/user-search-service/api/v3/search";
 const lmsGetPageUrl = "https://bff-gateway.zepto.com/lms/api/v2/get_page";
-
-/** Search POST body — session matches search headers (same as LMS curl). */
-const zeptoSearchUserSessionId = "c67a7eb4-b8b9-4766-add8-f905a0254c23";
-
-/** LMS get_page — headers copied verbatim from a working browser curl (store resolution). */
-const zeptoLmsGetPageHeaders: Record<string, string> = {
-  accept: "application/json, text/plain, */*",
-  "accept-language": "en-GB,en;q=0.6",
-  app_sub_platform: "WEB",
-  app_version: "15.8.4",
-  appversion: "15.8.4",
-  auth_from_cookie: "true",
-  auth_revamp_flow: "v2",
-  device_id: "802b7b52-2e18-42be-8959-bc455613b837",
-  deviceid: "802b7b52-2e18-42be-8959-bc455613b837",
-  marketplace_type: "SUPER_SAVER",
-  origin: "https://www.zepto.com",
-  platform: "WEB",
-  priority: "u=1, i",
-  referer: "https://www.zepto.com/",
-  "request-signature":
-    "deee273db9c34724b6b5220ade993ecc66c3ddc4b794cfb776bcd64c521e9e0e",
-  request_id: "869dc4a5-d861-4a66-8ee9-a50e68fbc92d",
-  requestid: "869dc4a5-d861-4a66-8ee9-a50e68fbc92d",
-  "sec-ch-ua":
-    '"Brave";v="147", "Not.A/Brand";v="8", "Chromium";v="147"',
-  "sec-ch-ua-mobile": "?1",
-  "sec-ch-ua-platform": '"Android"',
-  "sec-fetch-dest": "empty",
-  "sec-fetch-mode": "cors",
-  "sec-fetch-site": "same-site",
-  "sec-gpc": "1",
-  session_id: "c67a7eb4-b8b9-4766-add8-f905a0254c23",
-  sessionid: "c67a7eb4-b8b9-4766-add8-f905a0254c23",
-  source: "DIRECT",
-  tenant: "ZEPTO",
-  "user-agent":
-    "Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Mobile Safari/537.36"
-};
-
-/** user-search v3 — headers from working curl except store_* (filled from LMS). */
-const zeptoSearchHeadersBase: Record<string, string> = {
-  accept: "application/json, text/plain, */*",
-  "accept-language": "en-GB,en;q=0.6",
-  app_sub_platform: "WEB",
-  app_version: "15.8.4",
-  appversion: "15.8.4",
-  auth_from_cookie: "true",
-  auth_revamp_flow: "v2",
-  "content-type": "application/json",
-  device_id: "802b7b52-2e18-42be-8959-bc455613b837",
-  deviceid: "802b7b52-2e18-42be-8959-bc455613b837",
-  origin: "https://www.zepto.com",
-  platform: "WEB",
-  priority: "u=1, i",
-  referer: "https://www.zepto.com/",
-  "sec-ch-ua":
-    '"Brave";v="147", "Not.A/Brand";v="8", "Chromium";v="147"',
-  "sec-ch-ua-mobile": "?1",
-  "sec-ch-ua-platform": '"Android"',
-  "sec-fetch-dest": "empty",
-  "sec-fetch-mode": "cors",
-  "sec-fetch-site": "same-site",
-  "sec-gpc": "1",
-  session_id: "c67a7eb4-b8b9-4766-add8-f905a0254c23",
-  sessionid: "c67a7eb4-b8b9-4766-add8-f905a0254c23",
-  source: "DIRECT",
-  tenant: "ZEPTO",
-  "user-agent":
-    "Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Mobile Safari/537.36"
-};
-
-const staticZeptoStores = (): ResolvedZeptoStores => ({
-  storeId: "b4dc8d65-ed2e-4142-81b6-373982b13500",
-  storeIds:
-    "b4dc8d65-ed2e-4142-81b6-373982b13500,0059ff6a-7eb0-477a-a7f5-69256f2c444b",
-  storeEtas:
-    '{"b4dc8d65-ed2e-4142-81b6-373982b13500":-1,"0059ff6a-7eb0-477a-a7f5-69256f2c444b":-1}'
-});
 
 const nameKeys = ["name", "title", "productName", "displayName"] as const;
 const priceKeys = [
@@ -118,6 +52,9 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
 const ZEPTO_LOG_JSON_MAX = 400_000;
 
 const logZeptoJson = (label: string, payload: unknown) => {
+  if (!getZeptoEnv().debugJson) {
+    return;
+  }
   const text = JSON.stringify(payload, null, 2);
   if (text.length <= ZEPTO_LOG_JSON_MAX) {
     console.log(label, text);
@@ -275,6 +212,10 @@ const flattenZeptoGridRow = (row: Record<string, unknown>): Record<string, unkno
     if (isRecord(prod)) {
       Object.assign(merged, prod);
     }
+    const pv = pr.productVariant;
+    if (isRecord(pv)) {
+      Object.assign(merged, pv);
+    }
   }
 
   const sp = row.storeProduct;
@@ -294,11 +235,30 @@ const imageKeys = [
   "image"
 ] as const;
 
+const resolveImagePath = (raw: string): string | undefined => {
+  const u = raw.trim();
+  if (!u) {
+    return undefined;
+  }
+  if (u.startsWith("http://") || u.startsWith("https://")) {
+    return u;
+  }
+  if (u.startsWith("//")) {
+    return `https:${u}`;
+  }
+  const base = getZeptoEnv().imageCdnBase.replace(/\/$/, "");
+  const path = u.startsWith("/") ? u : `/${u}`;
+  return `${base}${path}`;
+};
+
 const pickImageUrl = (r: Record<string, unknown>): string | undefined => {
   for (const key of imageKeys) {
     const v = r[key];
-    if (typeof v === "string" && (v.startsWith("http") || v.startsWith("//"))) {
-      return v.startsWith("//") ? `https:${v}` : v;
+    if (typeof v === "string" && v.trim().length > 0) {
+      const resolved = resolveImagePath(v);
+      if (resolved) {
+        return resolved;
+      }
     }
   }
   const images = r.images;
@@ -306,12 +266,31 @@ const pickImageUrl = (r: Record<string, unknown>): string | undefined => {
     const first = images[0];
     for (const key of ["url", "path", "uri"] as const) {
       const u = first[key];
-      if (typeof u === "string" && (u.startsWith("http") || u.startsWith("//"))) {
-        return u.startsWith("//") ? `https:${u}` : u;
+      if (typeof u === "string" && u.trim().length > 0) {
+        const resolved = resolveImagePath(u);
+        if (resolved) {
+          return resolved;
+        }
       }
     }
   }
   return undefined;
+};
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const variantIdForZeptoPdp = (row: Record<string, unknown>): string | null => {
+  const pr = row.productResponse;
+  if (!isRecord(pr)) {
+    return null;
+  }
+  const pv = pr.productVariant;
+  if (!isRecord(pv) || typeof pv.id !== "string") {
+    return null;
+  }
+  const t = pv.id.trim();
+  return UUID_RE.test(t) ? t : null;
 };
 
 const pickStableProductId = (
@@ -340,22 +319,32 @@ const extractListingProduct = (
   }
   const id = pickStableProductId(flat, index, name);
   const cat =
-    typeof flat.category === "string"
-      ? flat.category
-      : typeof flat.categoryName === "string"
-        ? flat.categoryName
-        : undefined;
+    typeof flat.primaryCategoryName === "string"
+      ? flat.primaryCategoryName
+      : typeof flat.category === "string"
+        ? flat.category
+        : typeof flat.categoryName === "string"
+          ? flat.categoryName
+          : undefined;
+
+  const pvid = variantIdForZeptoPdp(row);
+  const pdpPath =
+    pvid && !id.startsWith("zepto-synth:")
+      ? `/pn/${zeptoSeoSlugFromName(name)}/pvid/${pvid}`
+      : undefined;
+
   return {
     id,
     name,
     price,
     currency,
     imageUrl: pickImageUrl(flat),
-    category: cat
+    category: cat,
+    ...(pdpPath ? { pdpPath } : {})
   };
 };
 
-/** Collect priced rows from Zepto SHOW_ALL_RESULTS layout (no per-row query filter). */
+/** Collect priced rows from Zepto search layout (PRODUCT_GRID / SEARCHED_PRODUCTS_*), e.g. SHOW_ALL_RESULTS or TYPED. */
 export const collectZeptoSearchProducts = (
   data: unknown,
   max = 48
@@ -433,6 +422,138 @@ const extractFromProductGrid = (
   return null;
 };
 
+/** Zepto search POST `query` — shorter than full cart line improves recall. */
+const zeptoSearchQueryForCartLine = (name: string): string => {
+  let s = stripCartLineMarketingSuffix(name)
+    .replace(/\|/g, " ")
+    .replace(/&/g, " and ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!s) {
+    return name.replace(/\|/g, " ").replace(/\s+/g, " ").trim();
+  }
+  const words = s.split(" ");
+  if (words.length > 6 || s.length > 72) {
+    // Four tokens (e.g. "Quaker Rolled Instant Oats") hits Zepto more reliably
+    // than five when the 5th is a weak tail ("High", "With", …).
+    s = words.slice(0, 4).join(" ").trim();
+  } else if (s.length > 120) {
+    s = s.slice(0, 120).trim();
+    const cut = s.lastIndexOf(" ");
+    if (cut > 48) {
+      s = s.slice(0, cut).trim();
+    }
+  }
+  return s.length > 0 ? s : name.trim();
+};
+
+const LISTING_MATCH_THRESHOLD = 0.34;
+
+/** Id fields on Zepto grid rows used to match browse cart lines (`zepto:<value>`). */
+const zeptoPrimaryIdKeys = [
+  "id",
+  "productId",
+  "storeProductId",
+  "sku",
+  "objectId"
+] as const;
+
+const flatRowMatchesZeptoPrimaryId = (
+  flat: Record<string, unknown>,
+  rawId: string
+): boolean => {
+  const want = rawId.trim();
+  if (!want) {
+    return false;
+  }
+  for (const key of zeptoPrimaryIdKeys) {
+    const v = flat[key];
+    if (typeof v === "string" && v === want) {
+      return true;
+    }
+  }
+  return false;
+};
+
+/**
+ * Browse cart lines use `id` like `zepto:<storeProductId>` from
+ * `pickStableProductId`. That value is sent on POST /api/price/compare; we use
+ * it here before fuzzy name matching (Zepto search curl only has `query` in JSON).
+ */
+const parseZeptoPrimaryIdFromCartItem = (item: CartItem): string | null => {
+  const id = item.id.trim();
+  if (id.startsWith("zepto-synth:")) {
+    return null;
+  }
+  if (id.startsWith("zepto:")) {
+    const raw = id.slice("zepto:".length).trim();
+    return raw.length > 0 ? raw : null;
+  }
+  return null;
+};
+
+/** Find a priced PRODUCT_GRID row whose Zepto id fields equal `rawId`. */
+const findPricedRowByZeptoPrimaryId = (
+  data: unknown,
+  rawId: string
+): { name: string; price: number } | null => {
+  if (!isRecord(data)) {
+    return null;
+  }
+  const layout = zeptoLayoutFromPayload(data);
+  if (!layout) {
+    return null;
+  }
+
+  for (const widget of layout) {
+    if (!isRecord(widget)) {
+      continue;
+    }
+    const wid = widget.widgetId;
+    const wname = widget.widgetName?.toString() ?? "";
+    const isSearchGrid =
+      wid === "PRODUCT_GRID" && wname.startsWith("SEARCHED_PRODUCTS");
+    if (!isSearchGrid) {
+      continue;
+    }
+    const rows = productRowsFromSearchGridWidget(widget.data);
+    for (const product of rows) {
+      if (!isRecord(product)) {
+        continue;
+      }
+      const flat = flattenZeptoGridRow(product);
+      if (!flatRowMatchesZeptoPrimaryId(flat, rawId)) {
+        continue;
+      }
+      const name = pickName(flat);
+      const price = coercePrice(flat);
+      if (name && price !== null) {
+        return { name, price };
+      }
+    }
+  }
+  return null;
+};
+
+const pickBestListingForCart = (
+  item: CartItem,
+  listings: ZeptoSearchProduct[]
+): { name: string; price: number } | null => {
+  let best: ZeptoSearchProduct | null = null;
+  let bestScore = 0;
+  for (const row of listings) {
+    const s = scoreCatalogNameVsCartLine(row.name, item.name);
+    if (s > bestScore) {
+      bestScore = s;
+      best = row;
+    }
+  }
+  if (!best || bestScore < LISTING_MATCH_THRESHOLD) {
+    return null;
+  }
+  return { name: best.name, price: best.price };
+};
+
 const walkForZeptoProduct = (
   node: unknown,
   query: string,
@@ -490,7 +611,7 @@ const buildEtasJson = (
 const fetchStoresFromLms = async (
   lat: number,
   lng: number
-): Promise<ResolvedZeptoStores | null> => {
+): Promise<ZeptoResolvedStores | null> => {
   const params = new URLSearchParams({
     latitude: String(lat),
     longitude: String(lng),
@@ -505,7 +626,7 @@ const fetchStoresFromLms = async (
     const { statusCode, body: raw } = await http1WithCurlFallback({
       url: `${lmsGetPageUrl}?${params}`,
       method: "GET",
-      headers: { ...zeptoLmsGetPageHeaders },
+      headers: buildZeptoLmsGetPageHeaders(),
       timeoutMs: 12_000,
       logLabel: "zepto-lms"
     });
@@ -550,7 +671,7 @@ const fetchStoresFromLms = async (
 
 const resolveZeptoStores = async (
   context: CompareContext
-): Promise<ResolvedZeptoStores> => {
+): Promise<ZeptoResolvedStores> => {
   const lat = context.location?.lat;
   const lng = context.location?.lng;
   if (
@@ -564,7 +685,7 @@ const resolveZeptoStores = async (
       return fromLms;
     }
   }
-  return staticZeptoStores();
+  return zeptoFallbackStores();
 };
 
 const fetchZeptoSearch = async (
@@ -576,7 +697,7 @@ const fetchZeptoSearch = async (
     query: query.trim(),
     pageNumber: 0,
     mode: "SHOW_ALL_RESULTS",
-    userSessionId: zeptoSearchUserSessionId
+    userSessionId: getZeptoEnv().searchUserSessionId
   });
 
   const { statusCode, body: raw } = await http1WithCurlFallback({
@@ -593,7 +714,9 @@ const fetchZeptoSearch = async (
     throw new Error(`HTTP ${statusCode}`);
   }
   if (raw === "invalid request") {
-    throw new Error("invalid request (check Zepto headers / session)");
+    throw new Error(
+      "Zepto returned invalid request — session/signature/cookie likely expired. Run `npm run import:zepto-curl` in apps/api with a fresh browser curl, restart the API, and set ZEPTO_COOKIE if your curl includes cookies."
+    );
   }
   const parsed = JSON.parse(raw) as unknown;
   console.log("[zepto] user-search v3 query:", query.trim());
@@ -601,12 +724,48 @@ const fetchZeptoSearch = async (
   return parsed;
 };
 
+/** Same BFF call as Zepto web when a typed autosuggest row is selected (`mode: TYPED` + intent). */
+const fetchZeptoSearchTyped = async (
+  query: string,
+  headers: Record<string, string>
+): Promise<unknown> => {
+  const payload = JSON.stringify({
+    query: query.trim(),
+    pageNumber: 0,
+    mode: "TYPED",
+    intentId: ZEPTO_TYPED_SEARCH_INTENT_ID
+  });
+
+  const { statusCode, body: raw } = await http1WithCurlFallback({
+    url: searchUrl,
+    method: "POST",
+    headers,
+    body: payload,
+    timeoutMs: 15_000,
+    logLabel: "zepto-search-typed"
+  });
+
+  if (statusCode < 200 || statusCode >= 300) {
+    console.log("[zepto] typed non-2xx", statusCode, raw.slice(0, 200));
+    throw new Error(`HTTP ${statusCode}`);
+  }
+  if (raw === "invalid request") {
+    throw new Error(
+      "Zepto returned invalid request — session/signature/cookie likely expired. Run `npm run import:zepto-curl` in apps/api with a fresh browser curl, restart the API, and set ZEPTO_COOKIE if your curl includes cookies."
+    );
+  }
+  const parsed = JSON.parse(raw) as unknown;
+  console.log("[zepto] user-search v3 typed query:", query.trim());
+  logZeptoJson("[zepto] user-search v3 typed response:", parsed);
+  return parsed;
+};
+
 const buildSearchHeaders = (
-  stores: ResolvedZeptoStores
+  stores: ZeptoResolvedStores
 ): Record<string, string> => {
   const requestId = randomUUID();
   return {
-    ...zeptoSearchHeadersBase,
+    ...buildZeptoSearchHeadersBase(),
     request_id: requestId,
     requestid: requestId,
     store_id: stores.storeId,
@@ -616,13 +775,16 @@ const buildSearchHeaders = (
   };
 };
 
+const normalizeZeptoBrowseQuery = (query: string): string =>
+  query.trim().replace(/\|/g, " ").replace(/\s+/g, " ").trim();
+
 /** Zepto browse: search + collect priced grid rows (for HTTP search API). */
 export async function zeptoSearchProducts(
   context: CompareContext,
   query: string,
   max = 48
 ): Promise<ZeptoSearchProduct[]> {
-  const q = query.trim();
+  const q = zeptoSearchQueryForCartLine(normalizeZeptoBrowseQuery(query));
   if (!q) {
     return [];
   }
@@ -632,24 +794,167 @@ export async function zeptoSearchProducts(
   return collectZeptoSearchProducts(data, max);
 }
 
-const fetchZeptoPrice = async (
-  item: CartItem,
-  stores: ResolvedZeptoStores
-): Promise<PlatformPrice> => {
+/** Zepto typed autosuggest selection: same `mode: TYPED` body as zepto.com; priced rows when PRODUCT_GRID is present. */
+export async function zeptoSearchProductsTyped(
+  context: CompareContext,
+  query: string,
+  max = 48
+): Promise<ZeptoSearchProduct[]> {
+  const q = zeptoSearchQueryForCartLine(normalizeZeptoBrowseQuery(query));
+  if (!q) {
+    return [];
+  }
+  const stores = await resolveZeptoStores(context);
   const headers = buildSearchHeaders(stores);
+  const data = await fetchZeptoSearchTyped(q, headers);
+  return collectZeptoSearchProducts(data, max);
+}
+
+const PDP_FALLBACK_MIN_SCORE = 0.12;
+
+const pickLooseListingForPdp = (
+  item: CartItem,
+  listings: ZeptoSearchProduct[]
+): ZeptoSearchProduct | null => {
+  if (listings.length === 0) {
+    return null;
+  }
+  let best: ZeptoSearchProduct | null = null;
+  let bestScore = 0;
+  for (const row of listings) {
+    const s = scoreCatalogNameVsCartLine(row.name, item.name);
+    if (s > bestScore) {
+      bestScore = s;
+      best = row;
+    }
+  }
+  if (best && bestScore >= PDP_FALLBACK_MIN_SCORE) {
+    return best;
+  }
+  if (listings.length === 1) {
+    return listings[0] ?? null;
+  }
+  return null;
+};
+
+const pvidFromZeptoListingId = (listingId: string): string | null => {
+  const t = listingId.trim();
+  if (!t.startsWith("zepto:") || t.startsWith("zepto-synth:")) {
+    return null;
+  }
+  const raw = t.slice("zepto:".length).trim();
+  return UUID_RE.test(raw) ? raw : null;
+};
+
+/**
+ * When BFF search cannot match a grid row, try www.zepto.com PDP HTML
+ * (`/pn/{seo-slug}/pvid/{uuid}`) using the cart line name for the slug.
+ */
+const tryZeptoPdpCartLinePrice = async (
+  item: CartItem,
+  primaryId: string | null,
+  listings: ZeptoSearchProduct[]
+): Promise<PlatformPrice | null> => {
+  let pvid =
+    primaryId && UUID_RE.test(primaryId.trim()) ? primaryId.trim() : null;
+  if (!pvid) {
+    const loose = pickLooseListingForPdp(item, listings);
+    if (loose) {
+      pvid = pvidFromZeptoListingId(loose.id);
+    }
+  }
+  if (!pvid) {
+    return null;
+  }
+
+  const slug = zeptoSeoSlugFromName(item.name);
+  let path: string;
+  try {
+    path = assertZeptoPdpPath(`/pn/${slug}/pvid/${pvid}`);
+  } catch {
+    return null;
+  }
 
   try {
-    const data = await fetchZeptoSearch(item.name, headers);
-    const match = walkForZeptoProduct(data, item.name);
+    const { statusCode, body } = await fetchZeptoPdpHtml(path);
+    if (statusCode < 200 || statusCode >= 300) {
+      return null;
+    }
+    const { priceInr } = parseZeptoPdpHtmlPrices(body);
+    if (priceInr === null) {
+      return null;
+    }
+    return {
+      platform: "zepto",
+      available: true,
+      price: priceInr * item.quantity,
+      currency,
+      productName: item.name
+    };
+  } catch {
+    return null;
+  }
+};
+
+const fetchZeptoPrice = async (
+  item: CartItem,
+  stores: ZeptoResolvedStores
+): Promise<PlatformPrice> => {
+  const headers = buildSearchHeaders(stores);
+  const primaryId = parseZeptoPrimaryIdFromCartItem(item);
+
+  try {
+    if (primaryId) {
+      const dataById = await fetchZeptoSearch(primaryId, headers);
+      const idHit = findPricedRowByZeptoPrimaryId(dataById, primaryId);
+      if (idHit) {
+        return {
+          platform: "zepto",
+          available: true,
+          price: idHit.price * item.quantity,
+          currency,
+          productName: idHit.name
+        };
+      }
+    }
+
+    const searchQuery = zeptoSearchQueryForCartLine(item.name);
+    const data = await fetchZeptoSearch(searchQuery, headers);
+    const listings = collectZeptoSearchProducts(data, 80);
+
+    if (primaryId) {
+      const idHitNameSearch = findPricedRowByZeptoPrimaryId(data, primaryId);
+      if (idHitNameSearch) {
+        return {
+          platform: "zepto",
+          available: true,
+          price: idHitNameSearch.price * item.quantity,
+          currency,
+          productName: idHitNameSearch.name
+        };
+      }
+    }
+
+    const narrow = stripCartLineMarketingSuffix(item.name);
+    let match =
+      walkForZeptoProduct(data, narrow) ??
+      walkForZeptoProduct(data, item.name) ??
+      pickBestListingForCart(item, listings);
 
     if (!match) {
+      const pdpHit = await tryZeptoPdpCartLinePrice(item, primaryId, listings);
+      if (pdpHit) {
+        return pdpHit;
+      }
       return {
         platform: "zepto",
         available: false,
         price: null,
         currency,
         productName: item.name,
-        reason: "No priced product matched in Zepto search response"
+        reason: primaryId
+          ? "No Zepto listing matched this cart line id or name search"
+          : "No priced product matched in Zepto search response"
       };
     }
 

@@ -1,12 +1,14 @@
 import { randomUUID } from "crypto";
 import express from "express";
-import { zeptoSearchProducts } from "../connectors/zepto.js";
+import { zeptoSearchProducts, zeptoSearchProductsTyped } from "../connectors/zepto.js";
 import { resolveLocationForCompare } from "../lib/compareLocation.js";
 const router = express.Router();
 router.post("/products", async (req, res) => {
     const body = (req.body ?? {});
     const query = typeof body.query === "string" ? body.query.trim() : "";
     const platform = typeof body.platform === "string" ? body.platform.trim() : "zepto";
+    const modeRaw = typeof body.mode === "string" ? body.mode.trim().toLowerCase() : "";
+    const zeptoMode = modeRaw === "typed" ? "typed" : "show_all";
     const maxRaw = body.max;
     const max = typeof maxRaw === "number" && Number.isFinite(maxRaw) && maxRaw > 0
         ? Math.min(96, Math.floor(maxRaw))
@@ -33,7 +35,9 @@ router.post("/products", async (req, res) => {
         clientDeviceId
     };
     try {
-        const products = await zeptoSearchProducts(compareContext, query, max);
+        const products = zeptoMode === "typed"
+            ? await zeptoSearchProductsTyped(compareContext, query, max)
+            : await zeptoSearchProducts(compareContext, query, max);
         const payload = {
             platform: "zepto",
             query,

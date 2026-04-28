@@ -127,6 +127,14 @@ curl -X POST http://localhost:4000/api/price/compare \
   -d '{"items":[{"id":"1","name":"Milk","quantity":1}],"platforms":["zepto","blinkit"]}'
 ```
 
+For **Zepto**, send browse cart line ids as `zepto:<listingId>` (same `id` as add-to-cart from search results). The API runs user-search with that id as `query` first, then matches `id` / `productId` / `storeProductId` / `sku` / `objectId` in the response before falling back to name search:
+
+```
+curl -X POST http://localhost:4000/api/price/compare \
+  -H "Content-Type: application/json" \
+  -d '{"items":[{"id":"zepto:YOUR_STORE_PRODUCT_ID","name":"Milk full name","quantity":2}],"platforms":["zepto"]}'
+```
+
 ## Current limitations
 
 - Instamart uses a best-effort HTML scrape; results may be blocked or empty

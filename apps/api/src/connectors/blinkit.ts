@@ -11,14 +11,23 @@ const searchBaseUrl = "https://blinkit.com/v1/layout/search";
 const defaultUserAgent =
   "Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Mobile Safari/537.36";
 
-/** Full `-b` cookie from a working Blinkit curl (Cloudflare + session). Replace when expired. */
-const blinkitCookie =
+/** Default `-b` cookie; override with `BLINKIT_COOKIE` in `apps/api/.env` when Cloudflare rotates. */
+const blinkitCookieDefault =
   "gr_1_deviceId=16bb8ec6-fbe4-4d15-b8f5-7338ce39b9c3; city=Dallas; gr_1_lat=12.955105999999999; gr_1_lon=77.6593211; gr_1_locality=Bengaluru; gr_1_landmark=Bengaluru%2C%20Karnataka%20560017%2C%20India; __cf_bm=4uMvTpDuu2eEREVPx8okL8SHlsSCIlGLpaRCxeaMShM-1776589602-1.0.1.1-mH3o_y8K.xtH49kcV2uJSswKeSHkoMw5GDNzkN5uyaoeEhn5DWl5MZFeIpiZeFT8HCrPdG1bVe3uT7gQDzT1bBgUFmB_GAXa9QWiDmrqTBY; _cfuvid=RPWqKKP5SAChL0OZ4nvYm3e3z389_y0SKWoq8Bp3wxo-1776589607662-0.0.1.1-604800000";
 
-const blinkitAuthKey =
+const blinkitAuthKeyDefault =
   "c761ec3633c22afad934fb17a66385c1c06c5472b4898b866b7306186d0bb477";
-const blinkitDeviceId = "9740169a532cc3ef";
-const blinkitSessionUuid = "312e3cdf-52a1-475f-b937-a9cb8db064ba";
+const blinkitDeviceIdDefault = "9740169a532cc3ef";
+const blinkitSessionUuidDefault = "312e3cdf-52a1-475f-b937-a9cb8db064ba";
+
+const blinkitCookie = () =>
+  process.env.BLINKIT_COOKIE?.trim() || blinkitCookieDefault;
+const blinkitAuthKey = () =>
+  process.env.BLINKIT_AUTH_KEY?.trim() || blinkitAuthKeyDefault;
+const blinkitDeviceId = () =>
+  process.env.BLINKIT_DEVICE_ID?.trim() || blinkitDeviceIdDefault;
+const blinkitSessionUuid = () =>
+  process.env.BLINKIT_SESSION_UUID?.trim() || blinkitSessionUuidDefault;
 
 const nameKeys = ["name", "title", "productName", "displayName", "product_name"] as const;
 const priceKeys = [
@@ -118,68 +127,58 @@ const walkForBlinkitProduct = (
   return null;
 };
 
-const buildSearchHeaders = (
+/**
+ * Headers aligned with Blinkit `POST /v1/layout/search` (empty JSON body) browser curl:
+ * `auth_key`, `device_id`, `lat`, `lon`, `session_uuid`, `cookie`, plus `user-agent` for Cloudflare.
+ */
+const buildBlinkitSearchHeaders = (
   lat: number,
   lng: number,
   deviceId: string,
-  sessionId: string,
-  query: string
-): Record<string, string> => {
-  const q = encodeURIComponent(query.trim());
-  const headers: Record<string, string> = {
-    accept: "*/*",
-    "accept-language": "en-GB,en;q=0.8",
-    "content-type": "application/json",
-    origin: "https://blinkit.com",
-    referer: `https://blinkit.com/s/?q=${q}`,
-    "user-agent": defaultUserAgent,
-    access_token: "null",
-    app_client: "consumer_web",
-    app_version: "1010101010",
-    auth_key: blinkitAuthKey,
-    device_id: deviceId,
-    lat: String(lat),
-    lon: String(lng),
-    session_uuid: sessionId,
-    web_app_version: "1008010016",
-    rn_bundle_version: "1009003012",
-    cookie: blinkitCookie
-  };
-
-  return headers;
-};
+  sessionId: string
+): Record<string, string> => ({
+  accept: "*/*",
+  "content-type": "application/json",
+  "user-agent": defaultUserAgent,
+  auth_key: blinkitAuthKey(),
+  device_id: deviceId,
+  lat: String(lat),
+  lon: String(lng),
+  session_uuid: sessionId,
+  cookie: blinkitCookie()
+});
 
 /**
- * POST /v1/layout/search — query string carries the "payload" (empty body).
- * First page: offset=0, page_index=0. Pagination adds last_snippet_type / last_widget_type (optional).
- * @see Blinkit web: offset/limit/actual_query/q/search_count/search_method/search_type/total_* params
+ * POST `https://blinkit.com/v1/layout/search?...` with empty body.
+ * `actual_query` and `q` are both set to the same searched value (cart line name).
+ * Count fields are first-page placeholders (Blinkit tolerates small integers for new searches).
  */
-const buildBlinkitSearchUrl = (query: string): string => {
-  const q = query.trim();
+const buildBlinkitLayoutSearchUrl = (searchedValue: string): string => {
+  const term = searchedValue.trim();
   const params = new URLSearchParams({
     offset: "0",
     limit: "12",
-    actual_query: q,
-    q,
-    search_count: "83",
+    actual_query: term,
+    q: term,
+    search_count: "1",
     search_method: "basic",
     search_type: "auto_suggest",
     page_index: "0",
     total_entities_processed: "1",
-    total_pagination_items: "83"
+    total_pagination_items: "1"
   });
   return `${searchBaseUrl}?${params.toString()}`;
 };
 
 const fetchBlinkitSearch = async (
-  query: string,
+  searchedValue: string,
   lat: number,
   lng: number,
   deviceId: string,
   sessionId: string
 ): Promise<unknown> => {
-  const url = buildBlinkitSearchUrl(query);
-  const headers = buildSearchHeaders(lat, lng, deviceId, sessionId, query);
+  const url = buildBlinkitLayoutSearchUrl(searchedValue);
+  const headers = buildBlinkitSearchHeaders(lat, lng, deviceId, sessionId);
 
   const { statusCode, body: raw } = await http1WithCurlFallback({
     url,
@@ -204,9 +203,10 @@ const fetchBlinkitPrice = async (
   sessionId: string
 ): Promise<PlatformPrice> => {
   try {
-    console.log("[blinkit] search", item.name.slice(0, 40));
-    const data = await fetchBlinkitSearch(item.name, lat, lng, deviceId, sessionId);
-    const match = walkForBlinkitProduct(data, item.name);
+    const searched = item.name.trim();
+    console.log("[blinkit] layout/search actual_query & q=", searched.slice(0, 80));
+    const data = await fetchBlinkitSearch(searched, lat, lng, deviceId, sessionId);
+    const match = walkForBlinkitProduct(data, searched);
 
     if (!match) {
       return {
@@ -270,9 +270,9 @@ export const blinkitConnector: PlatformConnector = {
       );
     }
 
-    const deviceId = context.clientDeviceId?.trim() || blinkitDeviceId;
+    const deviceId = context.clientDeviceId?.trim() || blinkitDeviceId();
 
-    const sessionId = blinkitSessionUuid;
+    const sessionId = blinkitSessionUuid();
 
     return Promise.all(
       items.map((item) =>

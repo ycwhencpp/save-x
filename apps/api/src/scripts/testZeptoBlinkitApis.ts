@@ -114,12 +114,12 @@ function buildBlinkitSearchUrl(q: string): string {
     limit: "12",
     actual_query: trimmed,
     q: trimmed,
-    search_count: "83",
+    search_count: "1",
     search_method: "basic",
     search_type: "auto_suggest",
     page_index: "0",
     total_entities_processed: "1",
-    total_pagination_items: "83"
+    total_pagination_items: "1"
   });
   return `https://blinkit.com/v1/layout/search?${params.toString()}`;
 }

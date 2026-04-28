@@ -19,6 +19,11 @@ export type ProductQuery = {
   note?: string;
 };
 
+/**
+ * Cart line for compare / handoff. `id` is a stable line key; when it is
+ * `zepto:<listingId>` (from browse add-to-cart), the Zepto connector uses
+ * `<listingId>` to match search results before falling back to name search.
+ */
 export type CartItem = ProductQuery & {
   id: string;
 };
@@ -91,6 +96,8 @@ export type ZeptoSearchProduct = {
   currency: string;
   imageUrl?: string;
   category?: string;
+  /** `/pn/{slug}/pvid/{variantId}` — used to refresh price from zepto.com PDP HTML. */
+  pdpPath?: string;
 };
 
 export type SearchProductsResponse = {
