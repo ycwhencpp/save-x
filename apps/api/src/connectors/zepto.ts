@@ -22,6 +22,7 @@ import {
   zeptoFallbackStores,
   type ZeptoResolvedStores
 } from "../lib/zeptoEnv.js";
+import { fetchPriceForItemWithCacheAndLimit } from "./itemFetch.js";
 import type { PlatformConnector } from "./types.js";
 import {
   buildSearchUrl,
@@ -669,9 +670,12 @@ const fetchStoresFromLms = async (
   }
 };
 
-const resolveZeptoStores = async (
+export const resolveZeptoStores = async (
   context: CompareContext
 ): Promise<ZeptoResolvedStores> => {
+  if (context.zeptoStoreSnapshot) {
+    return context.zeptoStoreSnapshot;
+  }
   const lat = context.location?.lat;
   const lng = context.location?.lng;
   if (
@@ -977,19 +981,21 @@ const fetchZeptoPrice = async (
   }
 };
 
+const zeptoFetchPriceForItem = (item: CartItem, context: CompareContext) =>
+  fetchPriceForItemWithCacheAndLimit("zepto", item, context, async () => {
+    const stores = await resolveZeptoStores(context);
+    return fetchZeptoPrice(item, stores);
+  });
+
 export const zeptoConnector: PlatformConnector = {
   info: {
     id: "zepto",
     label: "Zepto",
     homepage: "https://www.zepto.com"
   },
-  fetchPrices: async (items: CartItem[], context: CompareContext) => {
-    const stores = await resolveZeptoStores(context);
-
-    return Promise.all(
-      items.map((item) => fetchZeptoPrice(item, stores))
-    );
-  },
+  fetchPriceForItem: zeptoFetchPriceForItem,
+  fetchPrices: async (items: CartItem[], context: CompareContext) =>
+    Promise.all(items.map((item) => zeptoFetchPriceForItem(item, context))),
   buildHandoffLink: (items: CartItem[]) => {
     const query = items[0]?.name;
     const search = query ? buildSearchUrl("zepto", query) : null;

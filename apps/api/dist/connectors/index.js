@@ -5,41 +5,45 @@ import { flipkartMinutesConnector } from "./flipkartMinutes.js";
 import { instamartConnector } from "./instamart.js";
 import { buildSearchUrl } from "./utils.js";
 const currency = "INR";
-const createUnavailableConnector = (platform, label, homepage) => ({
-    info: {
-        id: platform,
-        label,
-        homepage
-    },
-    fetchPrices: async (items, _context) => items.map((item) => ({
+const createUnavailableConnector = (platform, label, homepage) => {
+    const unavailableRow = (item) => ({
         platform,
         available: false,
         price: null,
         currency,
         productName: item.name,
         reason: "Connector not configured yet"
-    })),
-    buildHandoffLink: (items) => {
-        const query = items[0]?.name;
-        const searchUrl = query ? buildSearchUrl(platform, query) : null;
-        if (searchUrl) {
+    });
+    return {
+        info: {
+            id: platform,
+            label,
+            homepage
+        },
+        fetchPriceForItem: async (item, _context) => unavailableRow(item),
+        fetchPrices: async (items, _ctx) => Promise.all(items.map((item) => unavailableRow(item))),
+        buildHandoffLink: (items) => {
+            const query = items[0]?.name;
+            const searchUrl = query ? buildSearchUrl(platform, query) : null;
+            if (searchUrl) {
+                return {
+                    platform,
+                    url: searchUrl,
+                    method: "deeplink",
+                    note: `Search for "${query}" then add remaining items.`
+                };
+            }
             return {
                 platform,
-                url: searchUrl,
-                method: "deeplink",
-                note: `Search for "${query}" then add remaining items.`
+                url: homepage,
+                method: "manual",
+                note: items.length > 0
+                    ? "Open the platform and add items manually."
+                    : "Open the platform to start a cart."
             };
         }
-        return {
-            platform,
-            url: homepage,
-            method: "manual",
-            note: items.length > 0
-                ? "Open the platform and add items manually."
-                : "Open the platform to start a cart."
-        };
-    }
-});
+    };
+};
 export const connectors = {
     zepto: zeptoConnector,
     blinkit: blinkitConnector,

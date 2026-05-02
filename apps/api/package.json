@@ -17,7 +17,8 @@
   "dependencies": {
     "@quickiest/shared": "file:../../packages/shared",
     "cors": "^2.8.5",
-    "express": "^4.19.2"
+    "express": "^4.19.2",
+    "undici": "^6.25.0"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",

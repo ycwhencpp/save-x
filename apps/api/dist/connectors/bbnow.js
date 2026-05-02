@@ -1,4 +1,5 @@
 import { randomUUID } from "crypto";
+import { fetchPriceForItemWithCacheAndLimit } from "./itemFetch.js";
 import { buildSearchUrl } from "./utils.js";
 const currency = "INR";
 const listingBase = "https://www.bigbasket.com/listing-svc/v2/products";
@@ -822,13 +823,15 @@ const fetchBbNowPrice = async (item, context) => {
         };
     }
 };
+const bbnowFetchItem = (item, context) => fetchPriceForItemWithCacheAndLimit("bbnow", item, context, () => fetchBbNowPrice(item, context));
 export const bbnowConnector = {
     info: {
         id: "bbnow",
         label: "BigBasket Now",
         homepage: "https://www.bigbasket.com"
     },
-    fetchPrices: async (items, context) => Promise.all(items.map((item) => fetchBbNowPrice(item, context))),
+    fetchPriceForItem: bbnowFetchItem,
+    fetchPrices: async (items, context) => Promise.all(items.map((item) => bbnowFetchItem(item, context))),
     buildHandoffLink: (items) => {
         const query = items[0]?.name;
         const searchUrl = query ? buildSearchUrl("bbnow", query) : null;

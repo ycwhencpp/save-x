@@ -2,6 +2,7 @@ import { randomUUID } from "crypto";
 
 import type { CartItem, CompareContext, PlatformPrice } from "@quickiest/shared";
 
+import { fetchPriceForItemWithCacheAndLimit } from "./itemFetch.js";
 import type { PlatformConnector } from "./types.js";
 import { buildSearchUrl } from "./utils.js";
 
@@ -990,14 +991,20 @@ const fetchBbNowPrice = async (
   }
 };
 
+const bbnowFetchItem = (item: CartItem, context: CompareContext) =>
+  fetchPriceForItemWithCacheAndLimit("bbnow", item, context, () =>
+    fetchBbNowPrice(item, context)
+  );
+
 export const bbnowConnector: PlatformConnector = {
   info: {
     id: "bbnow",
     label: "BigBasket Now",
     homepage: "https://www.bigbasket.com"
   },
+  fetchPriceForItem: bbnowFetchItem,
   fetchPrices: async (items: CartItem[], context: CompareContext) =>
-    Promise.all(items.map((item) => fetchBbNowPrice(item, context))),
+    Promise.all(items.map((item) => bbnowFetchItem(item, context))),
   buildHandoffLink: (items: CartItem[]) => {
     const query = items[0]?.name;
     const searchUrl = query ? buildSearchUrl("bbnow", query) : null;

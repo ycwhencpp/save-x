@@ -2,6 +2,7 @@ import { randomUUID } from "crypto";
 
 import type { CartItem, CompareContext, PlatformPrice } from "@quickiest/shared";
 
+import { fetchPriceForItemWithCacheAndLimit } from "./itemFetch.js";
 import type { PlatformConnector } from "./types.js";
 import { productNameMatchesSearchQuery } from "./utils.js";
 
@@ -280,14 +281,20 @@ const fetchFlipkartMinutesPrice = async (
   }
 };
 
+const flipkartFetchItem = (item: CartItem, ctx: CompareContext) =>
+  fetchPriceForItemWithCacheAndLimit("flipkart_minutes", item, ctx, () =>
+    fetchFlipkartMinutesPrice(item, ctx)
+  );
+
 export const flipkartMinutesConnector: PlatformConnector = {
   info: {
     id: "flipkart_minutes",
     label: "Flipkart Minutes",
     homepage: "https://www.flipkart.com"
   },
+  fetchPriceForItem: flipkartFetchItem,
   fetchPrices: async (items: CartItem[], ctx: CompareContext) =>
-    Promise.all(items.map((item) => fetchFlipkartMinutesPrice(item, ctx))),
+    Promise.all(items.map((item) => flipkartFetchItem(item, ctx))),
   buildHandoffLink: (items: CartItem[]) => {
     const query = items[0]?.name?.trim();
     const url = query

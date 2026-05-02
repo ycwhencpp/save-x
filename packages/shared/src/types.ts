@@ -63,6 +63,13 @@ export type CompareLocation = {
   city?: string;
 };
 
+/** Zepto LMS snapshot (store IDs + ETAs). Set by the API for batched pricing; clients omit. */
+export type ZeptoStoreSnapshot = {
+  storeId: string;
+  storeIds: string;
+  storeEtas: string;
+};
+
 /**
  * Per-request context from the client. `clientDeviceId` should be a stable UUID
  * (e.g. from localStorage) and is sent as `device_id` on platforms that support it.
@@ -70,6 +77,10 @@ export type CompareLocation = {
 export type CompareContext = {
   location?: CompareLocation;
   clientDeviceId: string;
+  /**
+   * Server-only: when set, Zepto skips repeated LMS calls during parallel item fetches.
+   */
+  zeptoStoreSnapshot?: ZeptoStoreSnapshot;
 };
 
 export type PriceCompareRequest = {

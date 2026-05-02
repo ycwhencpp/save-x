@@ -1,6 +1,7 @@
 import type { CartItem, CompareContext, PlatformPrice } from "@quickiest/shared";
 
 import { http1WithCurlFallback } from "../lib/curlHttp.js";
+import { fetchPriceForItemWithCacheAndLimit } from "./itemFetch.js";
 import type { PlatformConnector } from "./types.js";
 import { buildSearchUrl, productNameMatchesSearchQuery } from "./utils.js";
 
@@ -248,11 +249,42 @@ const unavailableAll = (items: CartItem[], reason: string): PlatformPrice[] =>
     reason
   }));
 
+const blinkitFetchItem = (item: CartItem, context: CompareContext) =>
+  fetchPriceForItemWithCacheAndLimit("blinkit", item, context, () =>
+    fetchBlinkitPrice(
+      item,
+      context.location!.lat!,
+      context.location!.lng!,
+      context.clientDeviceId?.trim() || blinkitDeviceId(),
+      blinkitSessionUuid()
+    )
+  );
+
 export const blinkitConnector: PlatformConnector = {
   info: {
     id: "blinkit",
     label: "Blinkit",
     homepage: "https://blinkit.com"
+  },
+  fetchPriceForItem: async (item, context) => {
+    const lat = context.location?.lat;
+    const lng = context.location?.lng;
+    if (
+      lat === undefined ||
+      lng === undefined ||
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng)
+    ) {
+      return {
+        platform: "blinkit",
+        available: false,
+        price: null,
+        currency,
+        productName: item.name,
+        reason: "Blinkit requires latitude and longitude coordinates"
+      };
+    }
+    return blinkitFetchItem(item, context);
   },
   fetchPrices: async (items: CartItem[], context: CompareContext) => {
     const lat = context.location?.lat;
@@ -270,14 +302,8 @@ export const blinkitConnector: PlatformConnector = {
       );
     }
 
-    const deviceId = context.clientDeviceId?.trim() || blinkitDeviceId();
-
-    const sessionId = blinkitSessionUuid();
-
     return Promise.all(
-      items.map((item) =>
-        fetchBlinkitPrice(item, lat, lng, deviceId, sessionId)
-      )
+      items.map((item) => blinkitConnector.fetchPriceForItem(item, context))
     );
   },
   buildHandoffLink: (items: CartItem[]) => {

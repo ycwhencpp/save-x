@@ -1,37 +1,50 @@
-import https from "node:https";
-import { URL } from "node:url";
-/**
- * Blinkit (and some CDNs) reject Node's global fetch() with HTTP 403 while
- * curl and Node's https module over HTTP/1.1 succeed — TLS/JA3 differs.
- * Use this for third-party APIs that block Undici's fingerprint.
- */
-export const http1Request = (options) => {
-    const u = new URL(options.url);
-    const body = options.body ?? "";
-    const headers = { ...options.headers };
-    if (options.method === "POST") {
-        headers["Content-Length"] = String(Buffer.byteLength(body));
-    }
-    return new Promise((resolve, reject) => {
-        const req = https.request({
-            method: options.method,
-            hostname: u.hostname,
-            path: `${u.pathname}${u.search}`,
-            headers,
-            ALPNProtocols: ["http/1.1"]
-        }, (res) => {
-            const chunks = [];
-            res.on("data", (chunk) => {
-                chunks.push(chunk);
-            });
-            res.on("end", () => {
-                resolve({
-                    statusCode: res.statusCode ?? 0,
-                    body: Buffer.concat(chunks).toString("utf8")
-                });
-            });
+import { Pool } from "undici";
+const pools = new Map();
+const getPool = (origin) => {
+    let pool = pools.get(origin);
+    if (!pool) {
+        pool = new Pool(origin, {
+            connections: 16,
+            keepAliveTimeout: 30_000,
+            keepAliveMaxTimeout: 60_000
         });
-        req.on("error", reject);
-        req.end(body.length > 0 ? body : undefined);
-    });
+        pools.set(origin, pool);
+    }
+    return pool;
+};
+const headersToUndici = (headers, method, body) => {
+    const out = { ...headers };
+    if (method === "POST") {
+        out["content-length"] = String(Buffer.byteLength(body));
+    }
+    return out;
+};
+/**
+ * HTTP/1.1 requests with a keep-alive connection pool (undici).
+ * Blinkit / some CDNs reject Undici/fetch fingerprints less often when pooled;
+ * caller may still fall back to curl via {@link ../curlHttp.js}.
+ */
+export const http1Request = async (options) => {
+    const u = new URL(options.url);
+    const origin = u.origin;
+    const pathAndQuery = `${u.pathname}${u.search}`;
+    const body = options.body ?? "";
+    const pool = getPool(origin);
+    const reqHeaders = headersToUndici(options.headers, options.method, body);
+    const reqOpts = {
+        path: pathAndQuery,
+        method: options.method,
+        headers: reqHeaders,
+        ...(options.method === "POST" ? { body } : {})
+    };
+    const res = await pool.request(reqOpts);
+    const chunks = [];
+    for await (const chunk of res.body) {
+        chunks.push(Buffer.from(chunk));
+    }
+    const text = Buffer.concat(chunks).toString("utf8");
+    return {
+        statusCode: res.statusCode,
+        body: text
+    };
 };

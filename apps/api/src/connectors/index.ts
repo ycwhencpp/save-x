@@ -19,48 +19,51 @@ const createUnavailableConnector = (
   platform: PlatformId,
   label: string,
   homepage: string
-): PlatformConnector => ({
-  info: {
-    id: platform,
-    label,
-    homepage
-  },
-  fetchPrices: async (
-    items: CartItem[],
-    _context: CompareContext
-  ): Promise<PlatformPrice[]> =>
-    items.map((item) => ({
-      platform,
-      available: false,
-      price: null,
-      currency,
-      productName: item.name,
-      reason: "Connector not configured yet"
-    })),
-  buildHandoffLink: (items: CartItem[]) => {
-    const query = items[0]?.name;
-    const searchUrl = query ? buildSearchUrl(platform, query) : null;
+): PlatformConnector => {
+  const unavailableRow = (item: CartItem): PlatformPrice => ({
+    platform,
+    available: false,
+    price: null,
+    currency,
+    productName: item.name,
+    reason: "Connector not configured yet"
+  });
 
-    if (searchUrl) {
+  return {
+    info: {
+      id: platform,
+      label,
+      homepage
+    },
+    fetchPriceForItem: async (item: CartItem, _context: CompareContext) =>
+      unavailableRow(item),
+    fetchPrices: async (items: CartItem[], _ctx: CompareContext) =>
+      Promise.all(items.map((item) => unavailableRow(item))),
+    buildHandoffLink: (items: CartItem[]) => {
+      const query = items[0]?.name;
+      const searchUrl = query ? buildSearchUrl(platform, query) : null;
+
+      if (searchUrl) {
+        return {
+          platform,
+          url: searchUrl,
+          method: "deeplink",
+          note: `Search for "${query}" then add remaining items.`
+        };
+      }
+
       return {
         platform,
-        url: searchUrl,
-        method: "deeplink",
-        note: `Search for "${query}" then add remaining items.`
+        url: homepage,
+        method: "manual",
+        note:
+          items.length > 0
+            ? "Open the platform and add items manually."
+            : "Open the platform to start a cart."
       };
     }
-
-    return {
-      platform,
-      url: homepage,
-      method: "manual",
-      note:
-        items.length > 0
-          ? "Open the platform and add items manually."
-          : "Open the platform to start a cart."
-    };
-  }
-});
+  };
+};
 
 export const connectors: ConnectorMap = {
   zepto: zeptoConnector,

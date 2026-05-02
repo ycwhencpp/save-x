@@ -1,4 +1,5 @@
 import { http1WithCurlFallback } from "../lib/curlHttp.js";
+import { fetchPriceForItemWithCacheAndLimit } from "./itemFetch.js";
 import { buildSearchUrl, productNameMatchesSearchQuery } from "./utils.js";
 const currency = "INR";
 const searchBaseUrl = "https://blinkit.com/v1/layout/search";
@@ -186,11 +187,30 @@ const unavailableAll = (items, reason) => items.map((item) => ({
     productName: item.name,
     reason
 }));
+const blinkitFetchItem = (item, context) => fetchPriceForItemWithCacheAndLimit("blinkit", item, context, () => fetchBlinkitPrice(item, context.location.lat, context.location.lng, context.clientDeviceId?.trim() || blinkitDeviceId(), blinkitSessionUuid()));
 export const blinkitConnector = {
     info: {
         id: "blinkit",
         label: "Blinkit",
         homepage: "https://blinkit.com"
+    },
+    fetchPriceForItem: async (item, context) => {
+        const lat = context.location?.lat;
+        const lng = context.location?.lng;
+        if (lat === undefined ||
+            lng === undefined ||
+            !Number.isFinite(lat) ||
+            !Number.isFinite(lng)) {
+            return {
+                platform: "blinkit",
+                available: false,
+                price: null,
+                currency,
+                productName: item.name,
+                reason: "Blinkit requires latitude and longitude coordinates"
+            };
+        }
+        return blinkitFetchItem(item, context);
     },
     fetchPrices: async (items, context) => {
         const lat = context.location?.lat;
@@ -201,9 +221,7 @@ export const blinkitConnector = {
             !Number.isFinite(lng)) {
             return unavailableAll(items, "Blinkit requires latitude and longitude coordinates");
         }
-        const deviceId = context.clientDeviceId?.trim() || blinkitDeviceId();
-        const sessionId = blinkitSessionUuid();
-        return Promise.all(items.map((item) => fetchBlinkitPrice(item, lat, lng, deviceId, sessionId)));
+        return Promise.all(items.map((item) => blinkitConnector.fetchPriceForItem(item, context)));
     },
     buildHandoffLink: (items) => {
         const query = items[0]?.name;

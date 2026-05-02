@@ -9,6 +9,11 @@ import type {
 
 export type PlatformConnector = {
   info: PlatformInfo;
+  /** Single line; used by compare/stream and by batch after cache + concurrency. */
+  fetchPriceForItem: (
+    item: CartItem,
+    context: CompareContext
+  ) => Promise<PlatformPrice>;
   fetchPrices: (
     items: CartItem[],
     context: CompareContext

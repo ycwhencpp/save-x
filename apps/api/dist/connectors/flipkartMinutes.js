@@ -1,4 +1,5 @@
 import { randomUUID } from "crypto";
+import { fetchPriceForItemWithCacheAndLimit } from "./itemFetch.js";
 import { productNameMatchesSearchQuery } from "./utils.js";
 const currency = "INR";
 const defaultApiBase = "https://2.rome.api.flipkart.com";
@@ -207,13 +208,15 @@ const fetchFlipkartMinutesPrice = async (item, context) => {
         };
     }
 };
+const flipkartFetchItem = (item, ctx) => fetchPriceForItemWithCacheAndLimit("flipkart_minutes", item, ctx, () => fetchFlipkartMinutesPrice(item, ctx));
 export const flipkartMinutesConnector = {
     info: {
         id: "flipkart_minutes",
         label: "Flipkart Minutes",
         homepage: "https://www.flipkart.com"
     },
-    fetchPrices: async (items, ctx) => Promise.all(items.map((item) => fetchFlipkartMinutesPrice(item, ctx))),
+    fetchPriceForItem: flipkartFetchItem,
+    fetchPrices: async (items, ctx) => Promise.all(items.map((item) => flipkartFetchItem(item, ctx))),
     buildHandoffLink: (items) => {
         const query = items[0]?.name?.trim();
         const url = query

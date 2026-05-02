@@ -1,3 +1,4 @@
+import { fetchPriceForItemWithCacheAndLimit } from "./itemFetch.js";
 import { productNameMatchesSearchQuery } from "./utils.js";
 import { buildSearchUrl } from "./utils.js";
 const currency = "INR";
@@ -442,13 +443,15 @@ const fetchInstamartPrice = async (item, context) => {
         };
     }
 };
+const instamartFetchItem = (item, ctx) => fetchPriceForItemWithCacheAndLimit("instamart", item, ctx, () => fetchInstamartPrice(item, ctx));
 export const instamartConnector = {
     info: {
         id: "instamart",
         label: "Swiggy Instamart",
         homepage: "https://www.swiggy.com/instamart"
     },
-    fetchPrices: async (items, ctx) => Promise.all(items.map((item) => fetchInstamartPrice(item, ctx))),
+    fetchPriceForItem: instamartFetchItem,
+    fetchPrices: async (items, ctx) => Promise.all(items.map((item) => instamartFetchItem(item, ctx))),
     buildHandoffLink: (items) => {
         const query = items[0]?.name;
         const searchUrl = query ? buildSearchUrl("instamart", query) : null;

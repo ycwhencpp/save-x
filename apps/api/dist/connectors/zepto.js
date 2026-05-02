@@ -3,6 +3,7 @@ import { http1WithCurlFallback } from "../lib/curlHttp.js";
 import { ZEPTO_TYPED_SEARCH_INTENT_ID } from "../lib/zeptoAutocomplete.js";
 import { assertZeptoPdpPath, fetchZeptoPdpHtml, parseZeptoPdpHtmlPrices, zeptoSeoSlugFromName } from "../lib/zeptoPdp.js";
 import { buildZeptoLmsGetPageHeaders, buildZeptoSearchHeadersBase, getZeptoEnv, zeptoFallbackStores } from "../lib/zeptoEnv.js";
+import { fetchPriceForItemWithCacheAndLimit } from "./itemFetch.js";
 import { buildSearchUrl, productNameMatchesSearchQuery, scoreCatalogNameVsCartLine, stripCartLineMarketingSuffix } from "./utils.js";
 const currency = "INR";
 /** Zepto BFF search (v3). */
@@ -543,7 +544,10 @@ const fetchStoresFromLms = async (lat, lng) => {
         return null;
     }
 };
-const resolveZeptoStores = async (context) => {
+export const resolveZeptoStores = async (context) => {
+    if (context.zeptoStoreSnapshot) {
+        return context.zeptoStoreSnapshot;
+    }
     const lat = context.location?.lat;
     const lng = context.location?.lng;
     if (lat !== undefined &&
@@ -793,16 +797,18 @@ const fetchZeptoPrice = async (item, stores) => {
         };
     }
 };
+const zeptoFetchPriceForItem = (item, context) => fetchPriceForItemWithCacheAndLimit("zepto", item, context, async () => {
+    const stores = await resolveZeptoStores(context);
+    return fetchZeptoPrice(item, stores);
+});
 export const zeptoConnector = {
     info: {
         id: "zepto",
         label: "Zepto",
         homepage: "https://www.zepto.com"
     },
-    fetchPrices: async (items, context) => {
-        const stores = await resolveZeptoStores(context);
-        return Promise.all(items.map((item) => fetchZeptoPrice(item, stores)));
-    },
+    fetchPriceForItem: zeptoFetchPriceForItem,
+    fetchPrices: async (items, context) => Promise.all(items.map((item) => zeptoFetchPriceForItem(item, context))),
     buildHandoffLink: (items) => {
         const query = items[0]?.name;
         const search = query ? buildSearchUrl("zepto", query) : null;

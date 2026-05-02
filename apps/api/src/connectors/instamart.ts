@@ -1,5 +1,6 @@
 import type { CartItem, CompareContext, PlatformPrice } from "@quickiest/shared";
 
+import { fetchPriceForItemWithCacheAndLimit } from "./itemFetch.js";
 import type { PlatformConnector } from "./types.js";
 import { productNameMatchesSearchQuery } from "./utils.js";
 import { buildSearchUrl } from "./utils.js";
@@ -551,14 +552,20 @@ const fetchInstamartPrice = async (
   }
 };
 
+const instamartFetchItem = (item: CartItem, ctx: CompareContext) =>
+  fetchPriceForItemWithCacheAndLimit("instamart", item, ctx, () =>
+    fetchInstamartPrice(item, ctx)
+  );
+
 export const instamartConnector: PlatformConnector = {
   info: {
     id: "instamart",
     label: "Swiggy Instamart",
     homepage: "https://www.swiggy.com/instamart"
   },
+  fetchPriceForItem: instamartFetchItem,
   fetchPrices: async (items: CartItem[], ctx: CompareContext) =>
-    Promise.all(items.map((item) => fetchInstamartPrice(item, ctx))),
+    Promise.all(items.map((item) => instamartFetchItem(item, ctx))),
   buildHandoffLink: (items: CartItem[]) => {
     const query = items[0]?.name;
     const searchUrl = query ? buildSearchUrl("instamart", query) : null;
