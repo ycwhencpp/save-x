@@ -1,6 +1,6 @@
 import { fetchPriceForItemWithCacheAndLimit } from "./itemFetch.js";
-import { productNameMatchesSearchQuery } from "./utils.js";
-import { buildSearchUrl } from "./utils.js";
+import { pickBestCandidateWithAi } from "../lib/productAi.js";
+import { buildQuantityMismatchNote, buildSearchUrl, CROSSPLATFORM_MATCH_THRESHOLD, parseQuantity, productNameMatchesSearchQuery, smartSearchQuery } from "./utils.js";
 const currency = "INR";
 const fetchSwiggyJson = async (url, headers) => {
     const controller = new AbortController();
@@ -62,6 +62,85 @@ const coerceMoney = (value) => {
     return coerceNumber(value);
 };
 const normalizeRupee = (amount) => amount > 1000 ? amount / 100 : amount;
+const imageKeys = [
+    "imageUrl",
+    "image_url",
+    "image",
+    "thumbnail",
+    "thumbnailUrl",
+    "primaryImage",
+    "mediaUrl"
+];
+const resolveInstamartImageUrl = (value) => {
+    const trimmed = value.trim();
+    if (!trimmed) {
+        return null;
+    }
+    if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+        return trimmed;
+    }
+    if (trimmed.startsWith("//")) {
+        return `https:${trimmed}`;
+    }
+    if (trimmed.startsWith("/")) {
+        return `https://www.swiggy.com${trimmed}`;
+    }
+    return null;
+};
+const pickImageFromValue = (value) => {
+    if (typeof value === "string") {
+        return resolveInstamartImageUrl(value) ?? undefined;
+    }
+    if (Array.isArray(value)) {
+        for (const entry of value) {
+            const found = pickImageFromValue(entry);
+            if (found) {
+                return found;
+            }
+        }
+        return undefined;
+    }
+    if (!value || typeof value !== "object") {
+        return undefined;
+    }
+    const record = value;
+    for (const key of ["url", "imageUrl", "image", "thumbnail", "path", "src"]) {
+        const raw = record[key];
+        if (typeof raw === "string") {
+            const resolved = resolveInstamartImageUrl(raw);
+            if (resolved) {
+                return resolved;
+            }
+        }
+    }
+    return undefined;
+};
+const imageFromRecord = (record) => {
+    for (const key of imageKeys) {
+        const found = pickImageFromValue(record[key]);
+        if (found) {
+            return found;
+        }
+    }
+    for (const key of ["media", "images", "productImage", "imageInfo"]) {
+        const found = pickImageFromValue(record[key]);
+        if (found) {
+            return found;
+        }
+    }
+    return undefined;
+};
+const imageFromInstamartVariation = (record) => {
+    const variations = record.variations;
+    if (!Array.isArray(variations) || variations.length === 0) {
+        return undefined;
+    }
+    const first = variations[0];
+    if (!first || typeof first !== "object") {
+        return undefined;
+    }
+    return imageFromRecord(first);
+};
 const priceFromInstamartVariation = (record) => {
     const variations = record.variations;
     if (!Array.isArray(variations) || variations.length === 0) {
@@ -86,6 +165,7 @@ const priceFromInstamartVariation = (record) => {
     }
     return null;
 };
+/** Extract a priced candidate from a record (strict: all query tokens must match). */
 const extractCandidate = (node, query) => {
     if (!node || typeof node !== "object") {
         return null;
@@ -102,6 +182,7 @@ const extractCandidate = (node, query) => {
         return null;
     }
     const instamartPrice = priceFromInstamartVariation(record);
+    const candidateImage = imageFromInstamartVariation(record) ?? imageFromRecord(record);
     if (instamartPrice !== null) {
         const idValue = record.id ??
             record.productId ??
@@ -111,7 +192,8 @@ const extractCandidate = (node, query) => {
         return {
             name: nameValue,
             price: instamartPrice,
-            id: typeof idValue === "string" ? idValue : undefined
+            id: typeof idValue === "string" ? idValue : undefined,
+            imageUrl: candidateImage
         };
     }
     for (const key of priceKeys) {
@@ -124,14 +206,59 @@ const extractCandidate = (node, query) => {
                 return {
                     name: nameValue,
                     price: normalizedPrice,
-                    id: typeof idValue === "string" ? idValue : undefined
+                    id: typeof idValue === "string" ? idValue : undefined,
+                    imageUrl: candidateImage
                 };
             }
         }
     }
     return null;
 };
-const walkForCandidate = (node, query, depth = 0) => {
+/** Extract a priced candidate WITHOUT name-matching gate (for scored ranking later). */
+const extractAnyPricedCandidate = (node) => {
+    if (!node || typeof node !== "object") {
+        return null;
+    }
+    const record = node;
+    const nameValue = record.name ??
+        record.title ??
+        record.displayName ??
+        record.itemName ??
+        record.productName ??
+        record.label;
+    if (typeof nameValue !== "string" || !nameValue.trim()) {
+        return null;
+    }
+    const instamartPrice = priceFromInstamartVariation(record);
+    const candidateImage = imageFromInstamartVariation(record) ?? imageFromRecord(record);
+    if (instamartPrice !== null) {
+        const idValue = record.id ?? record.productId ?? record.parentProductId ?? record.itemId ?? record.skuId;
+        return {
+            name: nameValue,
+            price: instamartPrice,
+            id: typeof idValue === "string" ? idValue : undefined,
+            imageUrl: candidateImage
+        };
+    }
+    for (const key of priceKeys) {
+        if (key in record) {
+            const raw = record[key];
+            const price = coerceMoney(raw);
+            if (price !== null) {
+                const normalizedPrice = normalizeRupee(price);
+                const idValue = record.id ?? record.productId ?? record.itemId ?? record.skuId;
+                return {
+                    name: nameValue,
+                    price: normalizedPrice,
+                    id: typeof idValue === "string" ? idValue : undefined,
+                    imageUrl: candidateImage
+                };
+            }
+        }
+    }
+    return null;
+};
+export const walkForCandidate = (node, query, depth = 0) => {
     if (depth > 10 || node === null || node === undefined) {
         return null;
     }
@@ -157,6 +284,28 @@ const walkForCandidate = (node, query, depth = 0) => {
     }
     return null;
 };
+/** Collect all priced candidates from the response tree (up to `max`). */
+const collectAllCandidates = (node, out, max, depth = 0) => {
+    if (depth > 10 || node === null || node === undefined || out.length >= max) {
+        return;
+    }
+    const candidate = extractAnyPricedCandidate(node);
+    if (candidate) {
+        out.push(candidate);
+    }
+    if (Array.isArray(node)) {
+        for (const entry of node) {
+            collectAllCandidates(entry, out, max, depth + 1);
+        }
+    }
+    else if (node && typeof node === "object") {
+        for (const value of Object.values(node)) {
+            collectAllCandidates(value, out, max, depth + 1);
+        }
+    }
+};
+/** Find best match from all candidates using scored cross-platform matching. */
+const findBestScoredCandidate = async (candidates, cartLineName) => pickBestCandidateWithAi(candidates, cartLineName, CROSSPLATFORM_MATCH_THRESHOLD);
 const collectProducts = (node, results) => {
     if (!node || typeof node !== "object") {
         return;
@@ -190,7 +339,8 @@ const extractFirstPrice = (node, depth = 0) => {
             if (price !== null) {
                 return {
                     name: "Instamart item",
-                    price: price > 1000 ? price / 100 : price
+                    price: price > 1000 ? price / 100 : price,
+                    imageUrl: imageFromRecord(record)
                 };
             }
         }
@@ -287,7 +437,8 @@ const fetchInstamartPrice = async (item, context) => {
         priority: "u=1, i"
     });
     const fetches = [];
-    const encodedQuery = encodeURIComponent(item.name.trim());
+    const searchTerm = smartSearchQuery(item.name);
+    const encodedQuery = encodeURIComponent(searchTerm);
     // Primary: typeahead / search suggestions (dynamic query per cart line).
     if (storeId) {
         const suggestBase = `https://www.swiggy.com/api/instamart/search/suggest-items/v2?query=${encodedQuery}&storeId=${storeId}&primaryStoreId=${storeId}&secondaryStoreId=`;
@@ -373,16 +524,43 @@ const fetchInstamartPrice = async (item, context) => {
         }
         let candidate = walkForCandidate(data, item.name);
         if (!candidate) {
+            // Strict match failed — try scored matching across all priced candidates
+            const allCandidates = [];
+            collectAllCandidates(data, allCandidates, 30);
+            candidate = await findBestScoredCandidate(allCandidates, item.name);
+        }
+        if (!candidate) {
             const products = {};
             collectProducts(data, products);
             const fallback = Object.entries(products).find(([name]) => productNameMatchesSearchQuery(name, item.name));
             if (fallback) {
+                const fbMqd = parseQuantity(fallback[0])?.display;
                 return {
                     platform: "instamart",
                     available: true,
                     price: fallback[1] * item.quantity,
                     currency,
-                    productName: fallback[0]
+                    productName: fallback[0],
+                    matchedQuantity: fbMqd,
+                    quantityMismatchNote: buildQuantityMismatchNote(item.name, fbMqd)
+                };
+            }
+            // Final fallback: scored match on collected products
+            const productCandidates = Object.entries(products).map(([name, price]) => ({
+                name,
+                price
+            }));
+            const aiBest = await pickBestCandidateWithAi(productCandidates, item.name, CROSSPLATFORM_MATCH_THRESHOLD);
+            if (aiBest) {
+                const bnMqd = parseQuantity(aiBest.name)?.display;
+                return {
+                    platform: "instamart",
+                    available: true,
+                    price: aiBest.price * item.quantity,
+                    currency,
+                    productName: aiBest.name,
+                    matchedQuantity: bnMqd,
+                    quantityMismatchNote: buildQuantityMismatchNote(item.name, bnMqd)
                 };
             }
         }
@@ -399,12 +577,17 @@ const fetchInstamartPrice = async (item, context) => {
                 const itemData = await fetchSwiggyJson(itemUrl, itemHeaders);
                 const itemCandidate = walkForCandidate(itemData, item.name) ?? extractFirstPrice(itemData);
                 if (itemCandidate) {
+                    const resolvedName = itemCandidate.name ?? candidate.name;
+                    const rnMqd = parseQuantity(resolvedName)?.display;
                     return {
                         platform: "instamart",
                         available: true,
                         price: itemCandidate.price * item.quantity,
                         currency,
-                        productName: itemCandidate.name ?? candidate.name
+                        productName: resolvedName,
+                        productImageUrl: itemCandidate.imageUrl ?? candidate.imageUrl,
+                        matchedQuantity: rnMqd,
+                        quantityMismatchNote: buildQuantityMismatchNote(item.name, rnMqd)
                     };
                 }
             }
@@ -422,12 +605,16 @@ const fetchInstamartPrice = async (item, context) => {
                 reason: "No matching price found (API returned no match)"
             };
         }
+        const candMqd = parseQuantity(candidate.name)?.display;
         return {
             platform: "instamart",
             available: true,
             price: candidate.price * item.quantity,
             currency,
-            productName: candidate.name
+            productName: candidate.name,
+            productImageUrl: candidate.imageUrl,
+            matchedQuantity: candMqd,
+            quantityMismatchNote: buildQuantityMismatchNote(item.name, candMqd)
         };
     }
     catch (error) {
@@ -443,7 +630,13 @@ const fetchInstamartPrice = async (item, context) => {
         };
     }
 };
-const instamartFetchItem = (item, ctx) => fetchPriceForItemWithCacheAndLimit("instamart", item, ctx, () => fetchInstamartPrice(item, ctx));
+const instamartFetchItem = (item, ctx) => fetchPriceForItemWithCacheAndLimit("instamart", item, ctx, async () => {
+    const result = await fetchInstamartPrice(item, ctx);
+    if (result.available && result.productName) {
+        result.productUrl = buildSearchUrl("instamart", smartSearchQuery(result.productName)) ?? undefined;
+    }
+    return result;
+});
 export const instamartConnector = {
     info: {
         id: "instamart",

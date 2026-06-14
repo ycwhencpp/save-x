@@ -135,6 +135,99 @@ curl -X POST http://localhost:4000/api/price/compare \
   -d '{"items":[{"id":"zepto:YOUR_STORE_PRODUCT_ID","name":"Milk full name","quantity":2}],"platforms":["zepto"]}'
 ```
 
+## BigBasket (BBNow) API contract
+
+The connector uses BigBasket's listing-svc v2 endpoint.
+
+### Endpoint
+
+```
+GET https://www.bigbasket.com/listing-svc/v2/products?type=ps&slug={slug}&page=1&bucket_id=72
+```
+
+Required headers: `Cookie` (session), `User-Agent`, `x-entry-context: bbnow`,
+`x-channel: BB-PWA`, `common-client-static-version: 101`.
+
+### Response structure
+
+```
+{
+  tabs: [
+    {
+      product_info: {
+        products: [ <Product>, ... ]
+      }
+    }
+  ]
+}
+```
+
+### Product object — key fields
+
+| Field | Example | Notes |
+|-------|---------|-------|
+| `brand` | `{ name: "Amul", slug: "amul" }` | Brand info. |
+| `desc` | `"Gold Full Cream Milk"` | Short product title (does NOT include quantity). |
+| `w` | `"500 ml"` or `"1 L"` | **Authoritative** quantity/weight string. Use this to match the cart line's size. |
+| `absolute_url` | `"/pd/40175764/amul-amul-gold-1-l/"` | PDP path. Contains SEO slug with brand + title. |
+| `images` | `[{ s, m, l, xl, xxl }]` | Array of image dicts — `m` is medium res. |
+| `pricing.discount.prim_price.sp` | `"32"` | Selling price (string — parse to float). |
+| `pricing.discount.mrp` | `"32"` | MRP (string). |
+| `parent_info` | `{ parent_id, child_id, is_default, ... }` | Links this SKU to its parent product group. |
+| `children` | `[ <Product>, ... ]` | **Other variants** of the same product (e.g. 1L sibling of a 500ml SKU). |
+
+### Variant matching — the `w` + `children` + `parent_info` relationship
+
+This is the most important part for correct pricing:
+
+1. Each product in `tabs.product_info.products` represents **one SKU** (e.g. Amul Gold 500 ml).
+2. Its `w` field is the **definitive** quantity: `"500 ml"`, `"1 L"`, `"200 g"`, etc.
+3. `children` contains **sibling variants** of the same product line (e.g. the 1L version).
+   Each child is a full product object with its own `w`, `pricing`, `absolute_url`, etc.
+4. `parent_info` links the SKU to its product group:
+   - `parent_id` = the "canonical" product ID of the group
+   - `child_id` = this specific SKU's ID
+   - `is_default` = `1` if this is the default variant shown on the listing page
+5. To match the correct variant for a cart line like "Amul Gold 500 ml":
+   - Collect the product **and** all its `children` as candidates.
+   - Compare each candidate's `w` against the cart line's parsed quantity.
+   - A 500ml cart line should pick the candidate with `w = "500 ml"`, NOT the
+     child with `w = "1 L"` (which would have a different price).
+
+### Example: Amul Gold 500 ml vs 1 L
+
+```
+Product (from listing):
+  w: "500 ml"     ← the SKU we see first
+  desc: "Gold Full Cream Milk"
+  pricing.discount.prim_price.sp: "32"
+  children: [
+    {
+      w: "1 L"    ← sibling variant
+      desc: "Gold"
+      pricing.discount.prim_price.sp: "65"
+      absolute_url: "/pd/40175764/amul-amul-gold-1-l/"
+    }
+  ]
+```
+
+If the user's cart says "Amul Gold **500 ml**", the connector must return Rs.32
+(the 500ml SKU), not Rs.65 (the 1L child).
+
+### Environment variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `GEMINI_API_KEY` | _(empty)_ | Google AI Studio API key for Gemini-powered product normalization. |
+| `GEMINI_MODEL` | `gemini-1.5-flash` | Gemini model name for normalization calls. |
+| `AI_MATCH_ENABLED` | `1` | Set to `0` to disable Gemini-assisted matching. |
+| `BBNOW_COOKIE` | _(auto-bootstrap)_ | Full cookie string from a logged-in bigbasket.com session. |
+| `BBNOW_USER_AGENT` | Chrome UA | Browser User-Agent to send. |
+| `BBNOW_BUCKET_ID` | `72` | Listing bucket ID (serviceability zone). |
+| `BBNOW_ROTATE_CSRF` | `false` | Rotate `csrftoken` on each request (experimental). |
+| `BBNOW_LISTING_GAP_MS` | `350` | Delay between sequential listing slug fetches. |
+| `BBNOW_LISTING_429_RETRIES` | `4` | Max retries on HTTP 429. |
+
 ## Current limitations
 
 - Instamart uses a best-effort HTML scrape; results may be blocked or empty

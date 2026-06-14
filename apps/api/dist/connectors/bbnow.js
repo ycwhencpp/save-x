@@ -1,6 +1,6 @@
 import { randomUUID } from "crypto";
 import { fetchPriceForItemWithCacheAndLimit } from "./itemFetch.js";
-import { buildSearchUrl } from "./utils.js";
+import { buildQuantityMismatchNote, buildSearchUrl, parseQuantity } from "./utils.js";
 const currency = "INR";
 const listingBase = "https://www.bigbasket.com/listing-svc/v2/products";
 const DEFAULT_BUCKET_ID = 72;
@@ -80,6 +80,24 @@ const STOP = new Set([
     "pcs",
     "pc"
 ]);
+const SLUG_NOISE_WORDS = new Set([
+    "with",
+    "without",
+    "free",
+    "high",
+    "low",
+    "added",
+    "refined",
+    "unrefined",
+    "fresh",
+    "best",
+    "super",
+    "new",
+    "value",
+    "offer",
+    "combo",
+    "deal"
+]);
 const collectSetCookiePair = (headers) => {
     const ext = headers;
     if (typeof ext.getSetCookie === "function") {
@@ -148,9 +166,96 @@ const bbListingGapMs = () => {
     const n = Number.parseInt(raw, 10);
     return Number.isFinite(n) && n >= 0 ? n : 350;
 };
+/** Maximum listing slugs fetched per cart line. */
+const bbMaxSlugsPerItem = () => {
+    const raw = process.env.BBNOW_MAX_SLUGS_PER_ITEM?.trim();
+    if (raw === "" || raw === undefined) {
+        return 6;
+    }
+    const n = Number.parseInt(raw, 10);
+    return Number.isFinite(n) && n >= 2 ? Math.min(n, 10) : 6;
+};
+/** Bootstrap cookie cache TTL in ms. */
+const bbCookieCacheTtlMs = () => {
+    const raw = process.env.BBNOW_BOOTSTRAP_COOKIE_TTL_MS?.trim();
+    if (raw === "" || raw === undefined) {
+        return 15 * 60 * 1000;
+    }
+    const n = Number.parseInt(raw, 10);
+    return Number.isFinite(n) && n >= 30_000 ? n : 15 * 60 * 1000;
+};
+/** Listing JSON cache TTL in ms to reuse slug responses across lines. */
+const bbListingCacheTtlMs = () => {
+    const raw = process.env.BBNOW_LISTING_CACHE_TTL_MS?.trim();
+    if (raw === "" || raw === undefined) {
+        return 2 * 60 * 1000;
+    }
+    const n = Number.parseInt(raw, 10);
+    return Number.isFinite(n) && n >= 1_000 ? n : 2 * 60 * 1000;
+};
+const listing429BaseDelayMs = () => {
+    const raw = process.env.BBNOW_LISTING_429_BASE_DELAY_MS?.trim();
+    if (raw === "" || raw === undefined) {
+        return 800;
+    }
+    const n = Number.parseInt(raw, 10);
+    return Number.isFinite(n) && n >= 200 ? n : 800;
+};
+const listing429MaxDelayMs = () => {
+    const raw = process.env.BBNOW_LISTING_429_MAX_DELAY_MS?.trim();
+    if (raw === "" || raw === undefined) {
+        return 12_000;
+    }
+    const n = Number.parseInt(raw, 10);
+    return Number.isFinite(n) && n >= 1_000 ? n : 12_000;
+};
 const sleep = (ms) => new Promise((resolve) => {
     setTimeout(resolve, ms);
 });
+let cachedBootstrapCookie = null;
+const getBootstrapCookieCached = async (userAgent, forceRefresh = false) => {
+    const now = Date.now();
+    if (!forceRefresh && cachedBootstrapCookie?.userAgent === userAgent) {
+        const age = now - cachedBootstrapCookie.fetchedAtMs;
+        if (age <= bbCookieCacheTtlMs()) {
+            return cachedBootstrapCookie.cookie;
+        }
+    }
+    const cookie = await bootstrapCookies(userAgent);
+    cachedBootstrapCookie = { userAgent, cookie, fetchedAtMs: now };
+    return cookie;
+};
+const listingResponseCache = new Map();
+const listingCacheKey = (slug, bucketId, location) => {
+    const lat = location?.lat !== undefined && Number.isFinite(location.lat)
+        ? String(location.lat)
+        : "";
+    const lng = location?.lng !== undefined && Number.isFinite(location.lng)
+        ? String(location.lng)
+        : "";
+    return `${slug}|${bucketId}|${lat}|${lng}`;
+};
+const getCachedListing = (key) => {
+    const row = listingResponseCache.get(key);
+    if (!row) {
+        return null;
+    }
+    if (Date.now() - row.cachedAtMs > bbListingCacheTtlMs()) {
+        listingResponseCache.delete(key);
+        return null;
+    }
+    return row.data;
+};
+const setCachedListing = (key, data) => {
+    listingResponseCache.set(key, { data, cachedAtMs: Date.now() });
+    // Keep memory bounded under long-lived dev servers.
+    if (listingResponseCache.size > 256) {
+        const oldest = listingResponseCache.keys().next().value;
+        if (typeof oldest === "string") {
+            listingResponseCache.delete(oldest);
+        }
+    }
+};
 const prepareBbListingCookie = (cookie) => bbRotateCsrfEnabled() ? withBbCsrfToken(cookie) : cookie;
 const buildBbListingHeaders = (cookie, userAgent) => ({
     Accept: "application/json, text/plain, */*",
@@ -160,7 +265,16 @@ const buildBbListingHeaders = (cookie, userAgent) => ({
     Referer: "https://www.bigbasket.com/",
     "User-Agent": userAgent,
     Cookie: prepareBbListingCookie(cookie),
-    "common-client-static-version": "101"
+    "common-client-static-version": "101",
+    "x-entry-context": "bbnow",
+    "x-channel": "BB-PWA",
+    "x-request-id": randomUUID(),
+    "sec-fetch-site": "same-site",
+    "sec-fetch-mode": "cors",
+    "sec-fetch-dest": "empty",
+    priority: "u=1, i",
+    "cache-control": "no-cache",
+    pragma: "no-cache"
 });
 /** Normalized cart / catalog line for word-based matching (spaces, not SEO hyphens). */
 export const bbNormalizeDisplayLine = (name) => name
@@ -297,6 +411,36 @@ const packSizeGate = (cartSeo, urlSeo) => {
     }
     return 1;
 };
+/**
+ * Penalize candidates whose quantity differs from the cart line's quantity.
+ *
+ * Uses the BB `w` field (e.g. "500 ml", "1 L") as the source of truth when
+ * available — this avoids false matches when `desc` or `urlSeo` omit the size.
+ * Falls back to parsing desc+slug only when `w` is absent.
+ */
+const quantitySizeGate = (cartLineName, candidateDesc, candidateUrlSeo, candidateW) => {
+    const cartQty = parseQuantity(cartLineName);
+    if (!cartQty)
+        return 1;
+    const candQty = candidateW
+        ? parseQuantity(candidateW)
+        : parseQuantity(`${candidateDesc} ${candidateUrlSeo.replace(/-/g, " ")}`);
+    if (!candQty)
+        return 1;
+    if (cartQty.unit !== candQty.unit)
+        return 0.2;
+    const diff = Math.abs(cartQty.totalGrams - candQty.totalGrams);
+    const maxQty = Math.max(cartQty.totalGrams, candQty.totalGrams);
+    if (maxQty === 0)
+        return 1;
+    if (diff === 0)
+        return 1;
+    if (diff / maxQty <= 0.1)
+        return 0.95;
+    if (diff / maxQty <= 0.25)
+        return 0.7;
+    return 0.3;
+};
 /** Prefer PDP slugs that include the same brand token as the cart SEO slug. */
 const brandGate = (cartSeo, urlSeo) => {
     const c = cartSeo.toLowerCase();
@@ -400,9 +544,12 @@ export const bbSeoMatchScore = (cartSeo, urlSeo) => {
 /**
  * Like {@link bbSeoMatchScore} but also scores the catalog `desc` against the
  * cart **display name** (`cartLineName` — normal words, not the hyphen SEO slug).
+ *
+ * @param candidateW - The BB `w` field ("500 ml", "1 L") for authoritative quantity gating.
  */
-export const bbSeoMatchScoreWithDesc = (cartSeo, urlSeo, desc, cartLineName) => {
-    const urlScore = bbSeoMatchScore(cartSeo, urlSeo);
+export const bbSeoMatchScoreWithDesc = (cartSeo, urlSeo, desc, cartLineName, candidateW) => {
+    const qtyGate = quantitySizeGate(cartLineName, desc, urlSeo, candidateW);
+    const urlScore = bbSeoMatchScore(cartSeo, urlSeo) * qtyGate;
     const t = desc.trim();
     if (!t) {
         return urlScore;
@@ -427,7 +574,8 @@ export const bbSeoMatchScoreWithDesc = (cartSeo, urlSeo, desc, cartLineName) => 
         breakfastCerealGate(cartSeo, urlSeo) *
         brandGate(cartSeo, brandBlob) *
         productFormGate(cartSeo, urlSeo) *
-        packSizeGate(cartSeo, urlSeo));
+        packSizeGate(cartSeo, urlSeo) *
+        qtyGate);
     return Math.max(urlScore, descScore);
 };
 /** Share of hyphen tokens from the cart SEO that appear in normalized slug + description (~half-match). */
@@ -476,7 +624,7 @@ const listingSlugsToTry = (name) => {
         .toLowerCase()
         .replace(/[^a-z0-9\s]/g, " ")
         .split(/\s+/)
-        .filter((w) => w.length > 2);
+        .filter((w) => w.length > 2 && !STOP.has(w) && !SLUG_NOISE_WORDS.has(w));
     const uniq = [];
     const add = (s) => {
         const v = s
@@ -505,7 +653,7 @@ const listingSlugsToTry = (name) => {
         add(w);
     }
     add(words.join("-").slice(0, 48).replace(/-+$/g, "") || words[0] || "groceries");
-    return prioritizeBbListingSlugs(uniq).slice(0, 8);
+    return prioritizeBbListingSlugs(uniq).slice(0, bbMaxSlugsPerItem());
 };
 const parseSp = (r) => {
     const pricing = r.pricing;
@@ -527,6 +675,20 @@ const parseSp = (r) => {
     const sp = Number.parseFloat(String(spRaw));
     return Number.isFinite(sp) && sp > 0 ? sp : null;
 };
+const extractImageUrl = (product) => {
+    const imgs = product.images;
+    if (!Array.isArray(imgs) || imgs.length === 0)
+        return null;
+    const first = imgs[0];
+    if (!isRecord(first))
+        return null;
+    for (const key of ["m", "l", "s"]) {
+        const v = first[key];
+        if (typeof v === "string" && v.startsWith("http"))
+            return v;
+    }
+    return null;
+};
 const pushProductTree = (product, out) => {
     if (!isRecord(product)) {
         return;
@@ -536,11 +698,14 @@ const pushProductTree = (product, out) => {
         const sp = parseSp(product);
         const slug = bbSeoSlugFromAbsoluteUrl(au);
         if (sp !== null && slug) {
+            const wRaw = product.w;
             out.push({
                 absoluteUrl: au,
                 desc: typeof product.desc === "string" ? product.desc : "",
                 sp,
-                urlSeo: slug
+                urlSeo: slug,
+                w: typeof wRaw === "string" && wRaw.trim() ? wRaw.trim() : null,
+                imageUrl: extractImageUrl(product)
             });
         }
     }
@@ -559,6 +724,59 @@ const logBbListingCurl = (url, headers) => {
         lines.push(`  --header ${shellDoubleQuote(`${k}: ${v}`)}`);
     }
     console.log("[bbnow] listing request curl:\n" + lines.join(" \\\n"));
+};
+const makeBbMalformedListingError = (message) => {
+    const err = new Error(message);
+    err.bbnowMalformedListing = true;
+    return err;
+};
+const isBbMalformedListingError = (error) => error instanceof Error &&
+    error.bbnowMalformedListing === true;
+const listingBodyPreview = (raw, maxChars = 220) => raw.replace(/\s+/g, " ").trim().slice(0, maxChars);
+const parseBbListingResponse = (slug, status, headers, raw) => {
+    const trimmed = raw.trim();
+    const contentType = headers.get("content-type") ?? "unknown";
+    const contentLength = headers.get("content-length") ?? "unknown";
+    if (!trimmed) {
+        console.log("[bbnow] empty listing payload", {
+            slug,
+            status,
+            contentType,
+            contentLength
+        });
+        throw makeBbMalformedListingError(`BigBasket vendor malformed response (empty listing payload, HTTP ${status}). Try again shortly.`);
+    }
+    const looksJson = /\bjson\b/i.test(contentType) || trimmed.startsWith("{") || trimmed.startsWith("[");
+    if (!looksJson) {
+        console.log("[bbnow] non-json listing payload", {
+            slug,
+            status,
+            contentType,
+            contentLength,
+            bodyLength: raw.length,
+            bodyPreview: listingBodyPreview(raw)
+        });
+        throw makeBbMalformedListingError(`BigBasket vendor malformed response (non-JSON listing payload, HTTP ${status}). Try again shortly.`);
+    }
+    try {
+        return JSON.parse(raw);
+    }
+    catch (error) {
+        const parseMessage = error instanceof Error ? error.message : String(error);
+        const malformedType = /Unexpected end of JSON input/i.test(parseMessage)
+            ? "truncated listing JSON"
+            : "invalid listing JSON";
+        console.log("[bbnow] listing json parse failed", {
+            slug,
+            status,
+            contentType,
+            contentLength,
+            bodyLength: raw.length,
+            parseMessage,
+            bodyPreview: listingBodyPreview(raw)
+        });
+        throw makeBbMalformedListingError(`BigBasket vendor malformed response (${malformedType}, HTTP ${status}). Try again shortly.`);
+    }
 };
 const collectCandidatesFromListing = (data) => {
     const out = [];
@@ -599,6 +817,11 @@ const listing429MaxAttempts = () => {
     return Number.isFinite(n) && n >= 1 ? Math.min(n, 8) : 4;
 };
 const fetchListingJson = async (slug, bucketId, cookie, userAgent, location) => {
+    const cacheKey = listingCacheKey(slug, bucketId, location);
+    const cached = getCachedListing(cacheKey);
+    if (cached !== null) {
+        return cached;
+    }
     const u = new URL(listingBase);
     u.searchParams.set("type", "ps");
     u.searchParams.set("slug", slug);
@@ -627,9 +850,24 @@ const fetchListingJson = async (slug, bucketId, cookie, userAgent, location) => 
             const raw = await response.text();
             if (response.status === 429) {
                 if (attempt + 1 < max429) {
-                    const base = 600 * 2 ** attempt;
-                    const jitter = Math.floor(Math.random() * 500);
-                    await sleep(base + jitter);
+                    const retryAfterHeader = response.headers.get("retry-after");
+                    const retryAfterMs = (() => {
+                        if (!retryAfterHeader)
+                            return null;
+                        const asSeconds = Number.parseFloat(retryAfterHeader);
+                        if (Number.isFinite(asSeconds) && asSeconds >= 0) {
+                            return Math.round(asSeconds * 1000);
+                        }
+                        const asDate = Date.parse(retryAfterHeader);
+                        if (!Number.isNaN(asDate)) {
+                            return Math.max(0, asDate - Date.now());
+                        }
+                        return null;
+                    })();
+                    const expBackoff = Math.min(listing429MaxDelayMs(), listing429BaseDelayMs() * 2 ** attempt);
+                    const jitter = Math.floor(Math.random() * Math.max(250, expBackoff * 0.4));
+                    const waitMs = Math.min(listing429MaxDelayMs(), Math.max(retryAfterMs ?? 0, expBackoff + jitter));
+                    await sleep(waitMs);
                     continue;
                 }
                 throw new Error(`HTTP ${response.status}`);
@@ -637,7 +875,9 @@ const fetchListingJson = async (slug, bucketId, cookie, userAgent, location) => 
             if (response.status < 200 || response.status >= 300) {
                 throw new Error(`HTTP ${response.status}`);
             }
-            return JSON.parse(raw);
+            const parsed = parseBbListingResponse(slug, response.status, response.headers, raw);
+            setCachedListing(cacheKey, parsed);
+            return parsed;
         }
         finally {
             clearTimeout(timeout);
@@ -665,11 +905,13 @@ const fetchBbNowPrice = async (item, context) => {
         : DEFAULT_BUCKET_ID;
     const pincode = context.location?.pincode?.trim();
     try {
-        let cookie = process.env.BBNOW_COOKIE?.trim() || (await bootstrapCookies(userAgent));
+        const envCookie = process.env.BBNOW_COOKIE?.trim();
+        let cookie = envCookie || (await getBootstrapCookieCached(userAgent));
         cookie = withBbPinCode(cookie, pincode);
         const slugs = listingSlugsToTry(item.name);
         let allCandidates = [];
         let pl400Hint = null;
+        let malformedResponseHint = null;
         const seenListingUrls = new Set();
         const mergeListingBatch = (batch) => {
             for (const c of batch) {
@@ -683,17 +925,39 @@ const fetchBbNowPrice = async (item, context) => {
         const bestMatchScoreSoFar = () => {
             let best = 0;
             for (const c of allCandidates) {
-                best = Math.max(best, bbSeoMatchScoreWithDesc(cartSeo, c.urlSeo, c.desc, item.name));
+                best = Math.max(best, bbSeoMatchScoreWithDesc(cartSeo, c.urlSeo, c.desc, item.name, c.w));
             }
             return best;
         };
         const gapMs = bbListingGapMs();
+        let refreshedCookieOn429 = false;
         for (let si = 0; si < slugs.length; si++) {
             if (si > 0 && gapMs > 0) {
                 await sleep(gapMs);
             }
             const slug = slugs[si];
-            const data = await fetchListingJson(slug, bucket, cookie, userAgent, context.location);
+            let data;
+            try {
+                data = await fetchListingJson(slug, bucket, cookie, userAgent, context.location);
+            }
+            catch (error) {
+                const msg = error instanceof Error ? error.message : String(error);
+                if (isBbMalformedListingError(error)) {
+                    malformedResponseHint = msg;
+                    continue;
+                }
+                if (!envCookie &&
+                    !refreshedCookieOn429 &&
+                    /\bHTTP 429\b/.test(msg)) {
+                    refreshedCookieOn429 = true;
+                    cookie = withBbPinCode(await getBootstrapCookieCached(userAgent, true), pincode);
+                    // Retry the same slug once with a fresh bootstrap cookie.
+                    si -= 1;
+                    await sleep(Math.max(gapMs, 500));
+                    continue;
+                }
+                throw error;
+            }
             const errList = data
                 ?.errors;
             if (Array.isArray(errList) && errList.length > 0) {
@@ -721,7 +985,9 @@ const fetchBbNowPrice = async (item, context) => {
                 productName: item.name,
                 reason: pl400Hint && !process.env.BBNOW_COOKIE?.trim()
                     ? `${pl400Hint} Set BBNOW_COOKIE from a logged-in bigbasket.com session, or ensure compare sends a 6-digit pincode.`
-                    : "No products returned for listing search slugs"
+                    : malformedResponseHint
+                        ? malformedResponseHint
+                        : "No products returned for listing search slugs"
             };
         }
         const tieBreak = (c) => {
@@ -763,7 +1029,7 @@ const fetchBbNowPrice = async (item, context) => {
         let bestScore = 0;
         let bestTie = -1;
         for (const c of allCandidates) {
-            const s = bbSeoMatchScoreWithDesc(cartSeo, c.urlSeo, c.desc, item.name);
+            const s = bbSeoMatchScoreWithDesc(cartSeo, c.urlSeo, c.desc, item.name, c.w);
             const t = tieBreak(c);
             if (s > bestScore + 1e-9 || (Math.abs(s - bestScore) < 1e-9 && t > bestTie)) {
                 bestScore = s;
@@ -804,12 +1070,18 @@ const fetchBbNowPrice = async (item, context) => {
                 reason: `No listing row reached ${Math.round(SEO_MATCH_MIN * 100)}% SEO match (best ${(bestScore * 100).toFixed(0)}%)`
             };
         }
+        const chosenQtyDisplay = chosen.w
+            ?? parseQuantity(`${chosen.desc} ${chosen.urlSeo.replace(/-/g, " ")}`)?.display;
         return {
             platform: "bbnow",
             available: true,
             price: chosen.sp * item.quantity,
             currency,
-            productName: chosen.desc.trim() || item.name
+            productName: chosen.desc.trim() || item.name,
+            productUrl: `https://www.bigbasket.com${chosen.absoluteUrl}`,
+            productImageUrl: chosen.imageUrl ?? undefined,
+            matchedQuantity: chosenQtyDisplay,
+            quantityMismatchNote: buildQuantityMismatchNote(item.name, chosenQtyDisplay)
         };
     }
     catch (error) {

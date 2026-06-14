@@ -12,7 +12,8 @@
     "import:flipkart-curl": "tsx src/scripts/importFlipkartCurl.ts",
     "import:zepto-curl": "tsx src/scripts/importZeptoCurl.ts",
     "import:blinkit-curl": "tsx src/scripts/importBlinkitCurl.ts",
-    "test:zepto-blinkit": "tsx src/scripts/testZeptoBlinkitApis.ts"
+    "test:zepto-blinkit": "tsx src/scripts/testZeptoBlinkitApis.ts",
+    "test:quantity-fit": "tsx --test src/lib/quantityPricing.test.ts src/connectors/bbnow.quantity-selection.test.ts"
   },
   "dependencies": {
     "@quickiest/shared": "file:../../packages/shared",

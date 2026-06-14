@@ -34,6 +34,20 @@ export type PlatformPrice = {
   price: number | null;
   currency: string;
   productName?: string;
+  /** Vendor search/product page URL so the user can verify which product was matched. */
+  productUrl?: string;
+  /** Product thumbnail from the vendor catalog (when available). */
+  productImageUrl?: string;
+  /** Matched product size/quantity display string (e.g. "500 ml", "1 kg"). */
+  matchedQuantity?: string;
+  /** Shown when the matched product's quantity differs from the cart line (e.g. "Price is for 1 L"). */
+  quantityMismatchNote?: string;
+  /** Original matched SKU line price before any equivalent-quantity normalization. */
+  rawMatchedPrice?: number;
+  /** Estimated price for requested parsed quantity when matched SKU quantity differs but unit is compatible. */
+  equivalentRequestedPrice?: number;
+  /** User-facing explanation for equivalentRequestedPrice. */
+  equivalentQuantityNote?: string;
   reason?: string;
 };
 
@@ -107,6 +121,13 @@ export type ZeptoSearchProduct = {
   currency: string;
   imageUrl?: string;
   category?: string;
+  /**
+   * Nutrition-related signals inferred from Zepto listing text (name/description),
+   * e.g. ["protein", "fibre", "fat"].
+   */
+  nutritionTags?: string[];
+  /** Listing pack-size label (e.g. "400 g", "1 L") when available. */
+  matchedQuantity?: string;
   /** `/pn/{slug}/pvid/{variantId}` — used to refresh price from zepto.com PDP HTML. */
   pdpPath?: string;
 };
