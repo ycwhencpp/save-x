@@ -4,7 +4,7 @@ import { ZEPTO_TYPED_SEARCH_INTENT_ID } from "../lib/zeptoAutocomplete.js";
 import { assertZeptoPdpPath, fetchZeptoPdpHtml, parseZeptoPdpHtmlPrices, zeptoSeoSlugFromName } from "../lib/zeptoPdp.js";
 import { buildZeptoLmsGetPageHeaders, buildZeptoSearchHeadersBase, getZeptoEnv, zeptoFallbackStores } from "../lib/zeptoEnv.js";
 import { fetchPriceForItemWithCacheAndLimit } from "./itemFetch.js";
-import { buildSearchUrl, productNameMatchesSearchQuery, scoreCatalogNameVsCartLine, stripCartLineMarketingSuffix } from "./utils.js";
+import { buildQuantityMismatchNote, buildSearchUrl, parseQuantity, productNameMatchesSearchQuery, scoreCatalogNameVsCartLine, smartSearchQuery, stripCartLineMarketingSuffix } from "./utils.js";
 const currency = "INR";
 /** Zepto BFF search (v3). */
 const searchUrl = "https://bff-gateway.zepto.com/user-search-service/api/v3/search";
@@ -219,6 +219,152 @@ const pickImageUrl = (r) => {
     return undefined;
 };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const zeptoQuantityFieldKeys = [
+    "displayQuantity",
+    "packsize",
+    "packSize",
+    "weight",
+    "quantity",
+    "netQuantity",
+    "variantQuantity",
+    "formattedPacksize"
+];
+const parseQuantityDisplayFromValue = (value) => {
+    if (typeof value !== "string") {
+        return null;
+    }
+    const parsed = parseQuantity(value);
+    return parsed?.display ?? null;
+};
+const pushQuantityCandidate = (out, value) => {
+    if (typeof value !== "string") {
+        return;
+    }
+    const t = value.trim();
+    if (!t) {
+        return;
+    }
+    out.push(t);
+};
+const pushQuantityFromWeightInGms = (out, value) => {
+    const n = typeof value === "number"
+        ? value
+        : typeof value === "string"
+            ? Number.parseFloat(value)
+            : NaN;
+    if (Number.isFinite(n) && n > 0) {
+        out.push(`${n} g`);
+    }
+};
+const pushQuantityFromValueAndUnit = (out, value, unit) => {
+    const raw = typeof value === "number"
+        ? String(value)
+        : typeof value === "string"
+            ? value.trim()
+            : "";
+    const u = typeof unit === "string" ? unit.trim() : "";
+    if (raw && u) {
+        out.push(`${raw} ${u}`);
+    }
+};
+const extractZeptoMatchedQuantity = (row, flat, fallbackName) => {
+    const candidates = [];
+    for (const key of zeptoQuantityFieldKeys) {
+        pushQuantityCandidate(candidates, flat[key]);
+    }
+    pushQuantityFromWeightInGms(candidates, flat.weightInGms);
+    pushQuantityFromValueAndUnit(candidates, flat.quantity, flat.unitOfMeasure);
+    pushQuantityFromValueAndUnit(candidates, flat.value, flat.unit);
+    const pr = row.productResponse;
+    if (isRecord(pr)) {
+        for (const key of zeptoQuantityFieldKeys) {
+            pushQuantityCandidate(candidates, pr[key]);
+        }
+        pushQuantityFromWeightInGms(candidates, pr.weightInGms);
+        pushQuantityFromValueAndUnit(candidates, pr.quantity, pr.unitOfMeasure);
+        const pv = pr.productVariant;
+        if (isRecord(pv)) {
+            for (const key of zeptoQuantityFieldKeys) {
+                pushQuantityCandidate(candidates, pv[key]);
+            }
+            pushQuantityFromWeightInGms(candidates, pv.weightInGms);
+            pushQuantityFromValueAndUnit(candidates, pv.quantity, pv.unitOfMeasure);
+            pushQuantityFromValueAndUnit(candidates, pv.value, pv.unit);
+        }
+    }
+    if (fallbackName) {
+        candidates.push(fallbackName);
+    }
+    for (const candidate of candidates) {
+        const parsed = parseQuantityDisplayFromValue(candidate);
+        if (parsed) {
+            return parsed;
+        }
+    }
+    return undefined;
+};
+const nutritionSourceFields = [
+    "name",
+    "description",
+    "subtitle",
+    "highlights",
+    "benefits",
+    "ingredients"
+];
+const pushNutritionText = (out, value) => {
+    if (typeof value === "string") {
+        const t = value.trim();
+        if (t.length > 0) {
+            out.push(t);
+        }
+        return;
+    }
+    if (Array.isArray(value)) {
+        for (const item of value) {
+            pushNutritionText(out, item);
+        }
+    }
+};
+const collectNutritionSourceText = (row, flat, fallbackName) => {
+    const parts = [fallbackName];
+    for (const key of nutritionSourceFields) {
+        pushNutritionText(parts, flat[key]);
+    }
+    const pr = row.productResponse;
+    if (isRecord(pr)) {
+        for (const key of nutritionSourceFields) {
+            pushNutritionText(parts, pr[key]);
+        }
+        const product = pr.product;
+        if (isRecord(product)) {
+            for (const key of nutritionSourceFields) {
+                pushNutritionText(parts, product[key]);
+            }
+        }
+    }
+    return parts.join(" | ");
+};
+const nutritionTagRules = [
+    ["protein", /\bprotein\b/i],
+    ["fat", /\bfat(?:ty)?\b|\bomega[-\s]?3\b/i],
+    ["carbs", /\bcarb(?:s|ohydrate(?:s)?)\b/i],
+    ["fibre", /\bfib(?:er|re)\b/i],
+    ["low-sugar", /\blow\s+sugar\b|\bno\s+added\s+sugar\b|\bsugar[-\s]?free\b/i],
+    ["gluten-free", /\bgluten[-\s]?free\b/i]
+];
+const extractNutritionTags = (row, flat, fallbackName) => {
+    const text = collectNutritionSourceText(row, flat, fallbackName);
+    if (!text) {
+        return undefined;
+    }
+    const tags = [];
+    for (const [tag, re] of nutritionTagRules) {
+        if (re.test(text)) {
+            tags.push(tag);
+        }
+    }
+    return tags.length > 0 ? tags : undefined;
+};
 const variantIdForZeptoPdp = (row) => {
     const pr = row.productResponse;
     if (!isRecord(pr)) {
@@ -259,6 +405,8 @@ const extractListingProduct = (row, index) => {
     const pdpPath = pvid && !id.startsWith("zepto-synth:")
         ? `/pn/${zeptoSeoSlugFromName(name)}/pvid/${pvid}`
         : undefined;
+    const matchedQuantity = extractZeptoMatchedQuantity(row, flat, name);
+    const nutritionTags = extractNutritionTags(row, flat, name);
     return {
         id,
         name,
@@ -266,6 +414,8 @@ const extractListingProduct = (row, index) => {
         currency,
         imageUrl: pickImageUrl(flat),
         category: cat,
+        ...(nutritionTags ? { nutritionTags } : {}),
+        ...(matchedQuantity ? { matchedQuantity } : {}),
         ...(pdpPath ? { pdpPath } : {})
     };
 };
@@ -360,7 +510,16 @@ const zeptoSearchQueryForCartLine = (name) => {
     }
     return s.length > 0 ? s : name.trim();
 };
-const LISTING_MATCH_THRESHOLD = 0.34;
+const LISTING_MATCH_THRESHOLD = 0.52;
+const zeptoProductUrlFromMatch = (match) => {
+    const pdpPath = match.pdpPath?.trim();
+    if (pdpPath) {
+        return pdpPath.startsWith("http://") || pdpPath.startsWith("https://")
+            ? pdpPath
+            : `https://www.zepto.com${pdpPath.startsWith("/") ? pdpPath : `/${pdpPath}`}`;
+    }
+    return buildSearchUrl("zepto", smartSearchQuery(match.name)) ?? undefined;
+};
 /** Id fields on Zepto grid rows used to match browse cart lines (`zepto:<value>`). */
 const zeptoPrimaryIdKeys = [
     "id",
@@ -429,16 +588,30 @@ const findPricedRowByZeptoPrimaryId = (data, rawId) => {
             const name = pickName(flat);
             const price = coercePrice(flat);
             if (name && price !== null) {
-                return { name, price };
+                const matchedQuantity = extractZeptoMatchedQuantity(product, flat, name);
+                const pvid = variantIdForZeptoPdp(product);
+                const pdpPath = pvid ? `/pn/${zeptoSeoSlugFromName(name)}/pvid/${pvid}` : undefined;
+                return {
+                    name,
+                    price,
+                    imageUrl: pickImageUrl(flat),
+                    ...(matchedQuantity ? { matchedQuantity } : {}),
+                    ...(pdpPath ? { pdpPath } : {})
+                };
             }
         }
     }
     return null;
 };
-const pickBestListingForCart = (item, listings) => {
+export const pickBestListingForCart = (item, listings) => {
     let best = null;
     let bestScore = 0;
+    const strictQuery = stripCartLineMarketingSuffix(item.name);
     for (const row of listings) {
+        // Avoid weak near-matches (e.g. lactose-free vs toned milk).
+        if (!productNameMatchesSearchQuery(row.name, strictQuery)) {
+            continue;
+        }
         const s = scoreCatalogNameVsCartLine(row.name, item.name);
         if (s > bestScore) {
             bestScore = s;
@@ -448,7 +621,37 @@ const pickBestListingForCart = (item, listings) => {
     if (!best || bestScore < LISTING_MATCH_THRESHOLD) {
         return null;
     }
-    return { name: best.name, price: best.price };
+    return {
+        name: best.name,
+        price: best.price,
+        imageUrl: best.imageUrl,
+        matchedQuantity: best.matchedQuantity,
+        pdpPath: best.pdpPath
+    };
+};
+export const hydrateMatchFromListings = (match, listings) => {
+    if (!match) {
+        return null;
+    }
+    if (match.imageUrl && match.matchedQuantity && match.pdpPath) {
+        return match;
+    }
+    const sameNameAndPrice = listings.find((row) => row.name.trim().toLowerCase() === match.name.trim().toLowerCase() &&
+        Math.abs(row.price - match.price) < 0.001);
+    const sameName = listings.find((row) => row.name.trim().toLowerCase() === match.name.trim().toLowerCase());
+    const sameSku = sameNameAndPrice ?? sameName;
+    if (!sameSku) {
+        return match;
+    }
+    const matchedQuantity = match.matchedQuantity ??
+        sameSku.matchedQuantity ??
+        parseQuantity(sameSku.name)?.display;
+    return {
+        ...match,
+        imageUrl: match.imageUrl ?? sameSku.imageUrl,
+        pdpPath: match.pdpPath ?? sameSku.pdpPath,
+        ...(matchedQuantity ? { matchedQuantity } : {})
+    };
 };
 const walkForZeptoProduct = (node, query, depth = 0) => {
     if (depth > 14 || node === null || node === undefined) {
@@ -639,7 +842,13 @@ export async function zeptoSearchProducts(context, query, max = 48) {
     const stores = await resolveZeptoStores(context);
     const headers = buildSearchHeaders(stores);
     const data = await fetchZeptoSearch(q, headers);
-    return collectZeptoSearchProducts(data, max);
+    const showAll = collectZeptoSearchProducts(data, max);
+    if (showAll.length > 0) {
+        return showAll;
+    }
+    // SHOW_ALL can occasionally return no PRODUCT_GRID; TYPED is a stable fallback.
+    const typedData = await fetchZeptoSearchTyped(q, headers);
+    return collectZeptoSearchProducts(typedData, max);
 }
 /** Zepto typed autosuggest selection: same `mode: TYPED` body as zepto.com; priced rows when PRODUCT_GRID is present. */
 export async function zeptoSearchProductsTyped(context, query, max = 48) {
@@ -687,11 +896,13 @@ const pvidFromZeptoListingId = (listingId) => {
  * (`/pn/{seo-slug}/pvid/{uuid}`) using the cart line name for the slug.
  */
 const tryZeptoPdpCartLinePrice = async (item, primaryId, listings) => {
+    let matchedQtyFromListing;
     let pvid = primaryId && UUID_RE.test(primaryId.trim()) ? primaryId.trim() : null;
     if (!pvid) {
         const loose = pickLooseListingForPdp(item, listings);
         if (loose) {
             pvid = pvidFromZeptoListingId(loose.id);
+            matchedQtyFromListing = loose.matchedQuantity;
         }
     }
     if (!pvid) {
@@ -714,12 +925,15 @@ const tryZeptoPdpCartLinePrice = async (item, primaryId, listings) => {
         if (priceInr === null) {
             return null;
         }
+        const mqd = matchedQtyFromListing ?? parseQuantity(item.name)?.display;
         return {
             platform: "zepto",
             available: true,
             price: priceInr * item.quantity,
             currency,
-            productName: item.name
+            productName: item.name,
+            matchedQuantity: mqd,
+            quantityMismatchNote: buildQuantityMismatchNote(item.name, mqd)
         };
     }
     catch {
@@ -734,34 +948,82 @@ const fetchZeptoPrice = async (item, stores) => {
             const dataById = await fetchZeptoSearch(primaryId, headers);
             const idHit = findPricedRowByZeptoPrimaryId(dataById, primaryId);
             if (idHit) {
+                const idMqd = idHit.matchedQuantity ?? parseQuantity(idHit.name)?.display;
                 return {
                     platform: "zepto",
                     available: true,
                     price: idHit.price * item.quantity,
                     currency,
-                    productName: idHit.name
+                    productName: idHit.name,
+                    productUrl: zeptoProductUrlFromMatch(idHit),
+                    productImageUrl: idHit.imageUrl,
+                    matchedQuantity: idMqd,
+                    quantityMismatchNote: buildQuantityMismatchNote(item.name, idMqd)
                 };
             }
         }
         const searchQuery = zeptoSearchQueryForCartLine(item.name);
         const data = await fetchZeptoSearch(searchQuery, headers);
-        const listings = collectZeptoSearchProducts(data, 80);
+        let listings = collectZeptoSearchProducts(data, 80);
+        let fallbackTypedData = null;
+        if (listings.length === 0) {
+            try {
+                fallbackTypedData = await fetchZeptoSearchTyped(searchQuery, headers);
+                const typedListings = collectZeptoSearchProducts(fallbackTypedData, 80);
+                if (typedListings.length > 0) {
+                    listings = typedListings;
+                }
+            }
+            catch {
+                /* keep SHOW_ALL data path */
+            }
+        }
         if (primaryId) {
             const idHitNameSearch = findPricedRowByZeptoPrimaryId(data, primaryId);
             if (idHitNameSearch) {
+                const idNsMqd = idHitNameSearch.matchedQuantity ??
+                    parseQuantity(idHitNameSearch.name)?.display;
                 return {
                     platform: "zepto",
                     available: true,
                     price: idHitNameSearch.price * item.quantity,
                     currency,
-                    productName: idHitNameSearch.name
+                    productName: idHitNameSearch.name,
+                    productUrl: zeptoProductUrlFromMatch(idHitNameSearch),
+                    productImageUrl: idHitNameSearch.imageUrl,
+                    matchedQuantity: idNsMqd,
+                    quantityMismatchNote: buildQuantityMismatchNote(item.name, idNsMqd)
                 };
+            }
+            if (fallbackTypedData) {
+                const idHitTyped = findPricedRowByZeptoPrimaryId(fallbackTypedData, primaryId);
+                if (idHitTyped) {
+                    const typedMqd = idHitTyped.matchedQuantity ?? parseQuantity(idHitTyped.name)?.display;
+                    return {
+                        platform: "zepto",
+                        available: true,
+                        price: idHitTyped.price * item.quantity,
+                        currency,
+                        productName: idHitTyped.name,
+                        productUrl: zeptoProductUrlFromMatch(idHitTyped),
+                        productImageUrl: idHitTyped.imageUrl,
+                        matchedQuantity: typedMqd,
+                        quantityMismatchNote: buildQuantityMismatchNote(item.name, typedMqd)
+                    };
+                }
             }
         }
         const narrow = stripCartLineMarketingSuffix(item.name);
-        let match = walkForZeptoProduct(data, narrow) ??
-            walkForZeptoProduct(data, item.name) ??
-            pickBestListingForCart(item, listings);
+        let match = pickBestListingForCart(item, listings) ??
+            walkForZeptoProduct(data, narrow) ??
+            walkForZeptoProduct(data, item.name);
+        if (!match && fallbackTypedData) {
+            match =
+                pickBestListingForCart(item, listings) ??
+                    walkForZeptoProduct(fallbackTypedData, narrow) ??
+                    walkForZeptoProduct(fallbackTypedData, item.name);
+        }
+        match = hydrateMatchFromListings(match, listings);
         if (!match) {
             const pdpHit = await tryZeptoPdpCartLinePrice(item, primaryId, listings);
             if (pdpHit) {
@@ -778,12 +1040,17 @@ const fetchZeptoPrice = async (item, stores) => {
                     : "No priced product matched in Zepto search response"
             };
         }
+        const matchMqd = match.matchedQuantity ?? parseQuantity(match.name)?.display;
         return {
             platform: "zepto",
             available: true,
             price: match.price * item.quantity,
             currency,
-            productName: match.name
+            productName: match.name,
+            productUrl: zeptoProductUrlFromMatch(match),
+            productImageUrl: match.imageUrl,
+            matchedQuantity: matchMqd,
+            quantityMismatchNote: buildQuantityMismatchNote(item.name, matchMqd)
         };
     }
     catch (error) {
@@ -799,7 +1066,11 @@ const fetchZeptoPrice = async (item, stores) => {
 };
 const zeptoFetchPriceForItem = (item, context) => fetchPriceForItemWithCacheAndLimit("zepto", item, context, async () => {
     const stores = await resolveZeptoStores(context);
-    return fetchZeptoPrice(item, stores);
+    const result = await fetchZeptoPrice(item, stores);
+    if (result.available && result.productName && !result.productUrl) {
+        result.productUrl = buildSearchUrl("zepto", smartSearchQuery(result.productName)) ?? undefined;
+    }
+    return result;
 });
 export const zeptoConnector = {
     info: {

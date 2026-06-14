@@ -1,6 +1,7 @@
 import { http1WithCurlFallback } from "../lib/curlHttp.js";
+import { pickBestCandidateWithAi } from "../lib/productAi.js";
 import { fetchPriceForItemWithCacheAndLimit } from "./itemFetch.js";
-import { buildSearchUrl, productNameMatchesSearchQuery } from "./utils.js";
+import { buildQuantityMismatchNote, buildSearchUrl, CROSSPLATFORM_MATCH_THRESHOLD, parseQuantity, productNameMatchesSearchQuery, smartSearchQuery } from "./utils.js";
 const currency = "INR";
 const searchBaseUrl = "https://blinkit.com/v1/layout/search";
 const defaultUserAgent = "Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Mobile Safari/537.36";
@@ -50,6 +51,68 @@ const pickName = (r) => {
     }
     return null;
 };
+const imageKeys = [
+    "imageUrl",
+    "image_url",
+    "image",
+    "thumbnail",
+    "thumbnailUrl",
+    "primaryImage",
+    "mediaUrl"
+];
+const resolveBlinkitImageUrl = (value) => {
+    const trimmed = value.trim();
+    if (!trimmed) {
+        return null;
+    }
+    if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+        return trimmed;
+    }
+    if (trimmed.startsWith("//")) {
+        return `https:${trimmed}`;
+    }
+    if (trimmed.startsWith("/")) {
+        return `https://blinkit.com${trimmed}`;
+    }
+    return null;
+};
+const pickImageFromValue = (value) => {
+    if (typeof value === "string") {
+        return resolveBlinkitImageUrl(value) ?? undefined;
+    }
+    if (Array.isArray(value)) {
+        for (const entry of value) {
+            const found = pickImageFromValue(entry);
+            if (found) {
+                return found;
+            }
+        }
+        return undefined;
+    }
+    if (!isRecord(value)) {
+        return undefined;
+    }
+    for (const key of ["url", "imageUrl", "image", "thumbnail"]) {
+        const raw = value[key];
+        if (typeof raw === "string") {
+            const resolved = resolveBlinkitImageUrl(raw);
+            if (resolved) {
+                return resolved;
+            }
+        }
+    }
+    return undefined;
+};
+const extractImageUrl = (r) => {
+    for (const key of imageKeys) {
+        const found = pickImageFromValue(r[key]);
+        if (found) {
+            return found;
+        }
+    }
+    return undefined;
+};
+/** Try to extract a priced product from a record (strict: all tokens must match). */
 const extractProductMatch = (r, query) => {
     const q = query.toLowerCase().trim();
     if (!q) {
@@ -63,33 +126,57 @@ const extractProductMatch = (r, query) => {
     if (price === null) {
         return null;
     }
-    return { name, price };
+    return { name, price, imageUrl: extractImageUrl(r) };
 };
-const walkForBlinkitProduct = (node, query, depth = 0) => {
-    if (depth > 14 || node === null || node === undefined) {
+/** Collect a priced candidate from a record if it has name + price. */
+const extractCandidate = (r) => {
+    const name = pickName(r);
+    if (!name)
         return null;
+    const price = coercePrice(r);
+    if (price === null)
+        return null;
+    return { name, price, imageUrl: extractImageUrl(r) };
+};
+/** Walk the JSON tree and collect ALL priced candidates (up to `max`). */
+const collectBlinkitCandidates = (node, out, max, depth = 0) => {
+    if (depth > 14 || node === null || node === undefined || out.length >= max) {
+        return;
     }
     if (isRecord(node)) {
-        const hit = extractProductMatch(node, query);
+        const hit = extractCandidate(node);
         if (hit) {
-            return hit;
+            out.push(hit);
         }
         for (const value of Object.values(node)) {
-            const found = walkForBlinkitProduct(value, query, depth + 1);
-            if (found) {
-                return found;
-            }
+            collectBlinkitCandidates(value, out, max, depth + 1);
         }
     }
     else if (Array.isArray(node)) {
         for (const entry of node) {
-            const found = walkForBlinkitProduct(entry, query, depth + 1);
-            if (found) {
-                return found;
-            }
+            collectBlinkitCandidates(entry, out, max, depth + 1);
         }
     }
-    return null;
+};
+/**
+ * Find the best matching product from Blinkit search response.
+ * First tries strict token matching; falls back to scored cross-platform matching
+ * across all candidates.
+ */
+export const walkForBlinkitProduct = async (node, query) => {
+    const candidates = [];
+    collectBlinkitCandidates(node, candidates, 30);
+    if (candidates.length === 0)
+        return null;
+    // Try strict match first (backward compat)
+    for (const c of candidates) {
+        if (productNameMatchesSearchQuery(c.name, query)) {
+            return c;
+        }
+    }
+    // Fall back to scored matching
+    const best = await pickBestCandidateWithAi(candidates, query, CROSSPLATFORM_MATCH_THRESHOLD);
+    return best;
 };
 /**
  * Headers aligned with Blinkit `POST /v1/layout/search` (empty JSON body) browser curl:
@@ -146,10 +233,10 @@ const fetchBlinkitSearch = async (searchedValue, lat, lng, deviceId, sessionId) 
 };
 const fetchBlinkitPrice = async (item, lat, lng, deviceId, sessionId) => {
     try {
-        const searched = item.name.trim();
+        const searched = smartSearchQuery(item.name);
         console.log("[blinkit] layout/search actual_query & q=", searched.slice(0, 80));
         const data = await fetchBlinkitSearch(searched, lat, lng, deviceId, sessionId);
-        const match = walkForBlinkitProduct(data, searched);
+        const match = await walkForBlinkitProduct(data, item.name);
         if (!match) {
             return {
                 platform: "blinkit",
@@ -160,12 +247,16 @@ const fetchBlinkitPrice = async (item, lat, lng, deviceId, sessionId) => {
                 reason: "No matching product found in search results"
             };
         }
+        const blinkMqd = parseQuantity(match.name)?.display;
         return {
             platform: "blinkit",
             available: true,
             price: match.price * item.quantity,
             currency,
-            productName: match.name
+            productName: match.name,
+            productImageUrl: match.imageUrl,
+            matchedQuantity: blinkMqd,
+            quantityMismatchNote: buildQuantityMismatchNote(item.name, blinkMqd)
         };
     }
     catch (error) {
@@ -187,7 +278,13 @@ const unavailableAll = (items, reason) => items.map((item) => ({
     productName: item.name,
     reason
 }));
-const blinkitFetchItem = (item, context) => fetchPriceForItemWithCacheAndLimit("blinkit", item, context, () => fetchBlinkitPrice(item, context.location.lat, context.location.lng, context.clientDeviceId?.trim() || blinkitDeviceId(), blinkitSessionUuid()));
+const blinkitFetchItem = (item, context) => fetchPriceForItemWithCacheAndLimit("blinkit", item, context, async () => {
+    const result = await fetchBlinkitPrice(item, context.location.lat, context.location.lng, context.clientDeviceId?.trim() || blinkitDeviceId(), blinkitSessionUuid());
+    if (result.available && result.productName) {
+        result.productUrl = buildSearchUrl("blinkit", smartSearchQuery(result.productName)) ?? undefined;
+    }
+    return result;
+});
 export const blinkitConnector = {
     info: {
         id: "blinkit",

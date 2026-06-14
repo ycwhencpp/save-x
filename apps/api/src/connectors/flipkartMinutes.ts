@@ -3,8 +3,16 @@ import { randomUUID } from "crypto";
 import type { CartItem, CompareContext, PlatformPrice } from "@quickiest/shared";
 
 import { fetchPriceForItemWithCacheAndLimit } from "./itemFetch.js";
+import { pickBestCandidateWithAi } from "../lib/productAi.js";
 import type { PlatformConnector } from "./types.js";
-import { productNameMatchesSearchQuery } from "./utils.js";
+import {
+  buildQuantityMismatchNote,
+  buildSearchUrl,
+  CROSSPLATFORM_MATCH_THRESHOLD,
+  parseQuantity,
+  productNameMatchesSearchQuery,
+  smartSearchQuery
+} from "./utils.js";
 
 const currency = "INR";
 
@@ -81,6 +89,12 @@ type ProductTitles = {
   subtitle?: string;
 };
 
+type FlipkartCandidate = {
+  name: string;
+  price: number;
+  imageUrl?: string;
+};
+
 const displayNameFromTitles = (titles: ProductTitles | undefined): string => {
   if (!titles) {
     return "";
@@ -93,6 +107,81 @@ const displayNameFromTitles = (titles: ProductTitles | undefined): string => {
     return fromParts;
   }
   return typeof titles.newTitle === "string" ? titles.newTitle : "";
+};
+
+const resolveFlipkartImageUrl = (value: string): string | null => {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("//")) {
+    return `https:${trimmed}`;
+  }
+  if (trimmed.startsWith("/")) {
+    return `https://www.flipkart.com${trimmed}`;
+  }
+  return null;
+};
+
+const pickImageFromUnknown = (value: unknown): string | undefined => {
+  if (typeof value === "string") {
+    return resolveFlipkartImageUrl(value) ?? undefined;
+  }
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const found = pickImageFromUnknown(entry);
+      if (found) {
+        return found;
+      }
+    }
+    return undefined;
+  }
+  if (!value || typeof value !== "object") {
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of ["url", "imageUrl", "image", "thumbnail", "path", "src"] as const) {
+    const raw = record[key];
+    if (typeof raw === "string") {
+      const resolved = resolveFlipkartImageUrl(raw);
+      if (resolved) {
+        return resolved;
+      }
+    }
+  }
+  return undefined;
+};
+
+const imageFromFlipkartListing = (
+  value: Record<string, unknown>
+): string | undefined => {
+  for (const key of [
+    "imageUrl",
+    "image",
+    "thumbnail",
+    "thumbnailUrl",
+    "primaryImage",
+    "productImage"
+  ] as const) {
+    const found = pickImageFromUnknown(value[key]);
+    if (found) {
+      return found;
+    }
+  }
+  const media = value.media;
+  if (media && typeof media === "object") {
+    const mrec = media as Record<string, unknown>;
+    for (const key of ["images", "imageInfo", "gallery", "thumbnails"] as const) {
+      const found = pickImageFromUnknown(mrec[key]);
+      if (found) {
+        return found;
+      }
+    }
+  }
+  return undefined;
 };
 
 const priceFromListing = (pricing: Record<string, unknown> | undefined): number | null => {
@@ -117,10 +206,14 @@ const priceFromListing = (pricing: Record<string, unknown> | undefined): number 
   return null;
 };
 
-const matchProductInResponse = (
+/**
+ * Find best matching product from Flipkart search response.
+ * Tries strict token match first, then falls back to scored cross-platform matching.
+ */
+export const matchProductInResponse = async (
   data: unknown,
   query: string
-): { name: string; price: number } | null => {
+): Promise<FlipkartCandidate | null> => {
   const q = query.toLowerCase().trim();
   if (!q) {
     return null;
@@ -130,6 +223,8 @@ const matchProductInResponse = (
   if (!Array.isArray(slots)) {
     return null;
   }
+
+  const candidates: FlipkartCandidate[] = [];
 
   for (const slot of slots) {
     const widget = (slot as { widget?: Record<string, unknown> })?.widget;
@@ -147,18 +242,26 @@ const matchProductInResponse = (
         continue;
       }
       const display = displayNameFromTitles(value.titles as ProductTitles);
-      if (!productNameMatchesSearchQuery(display, query)) {
-        continue;
-      }
+      if (!display) continue;
       const pricing = value.pricing as Record<string, unknown> | undefined;
       const price = priceFromListing(pricing);
       if (price !== null) {
-        return { name: display, price };
+        const imageUrl = imageFromFlipkartListing(value);
+        if (productNameMatchesSearchQuery(display, query)) {
+          return { name: display, price, imageUrl };
+        }
+        candidates.push({ name: display, price, imageUrl });
       }
     }
   }
 
-  return null;
+  // Fall back to scored matching across all candidates
+  const best = await pickBestCandidateWithAi(
+    candidates,
+    query,
+    CROSSPLATFORM_MATCH_THRESHOLD
+  );
+  return best;
 };
 
 const fetchFlipkartJson = async (
@@ -219,7 +322,8 @@ const fetchFlipkartMinutesPrice = async (
     Cookie: flipkartCookie
   };
 
-  const searchUri = buildSearchPageUri(item.name);
+  const searchTerm = smartSearchQuery(item.name);
+  const searchUri = buildSearchPageUri(searchTerm);
   let body = buildPageBody(
     searchUri,
     pincode,
@@ -229,9 +333,9 @@ const fetchFlipkartMinutesPrice = async (
   );
 
   try {
-    console.log("[flipkart_minutes] page/fetch", searchUri.slice(0, 80), "…");
+    console.log("[flipkart_minutes] page/fetch q=", searchTerm.slice(0, 80), "…");
     let data = await fetchFlipkartJson(apiBase, body, headerExtras);
-    let match = matchProductInResponse(data, item.name);
+    let match = await matchProductInResponse(data, item.name);
 
     if (!match) {
       const previewUri = extractPreviewPageUri(data);
@@ -245,7 +349,7 @@ const fetchFlipkartMinutesPrice = async (
           flipkartNetworkSpeed
         );
         data = await fetchFlipkartJson(apiBase, body, headerExtras);
-        match = matchProductInResponse(data, item.name);
+        match = await matchProductInResponse(data, item.name);
       }
     }
 
@@ -261,12 +365,16 @@ const fetchFlipkartMinutesPrice = async (
       };
     }
 
+    const fkMqd = parseQuantity(match.name)?.display;
     return {
       platform: "flipkart_minutes",
       available: true,
       price: match.price * item.quantity,
       currency,
-      productName: match.name
+      productName: match.name,
+      productImageUrl: match.imageUrl,
+      matchedQuantity: fkMqd,
+      quantityMismatchNote: buildQuantityMismatchNote(item.name, fkMqd)
     };
   } catch (error) {
     return {
@@ -282,9 +390,13 @@ const fetchFlipkartMinutesPrice = async (
 };
 
 const flipkartFetchItem = (item: CartItem, ctx: CompareContext) =>
-  fetchPriceForItemWithCacheAndLimit("flipkart_minutes", item, ctx, () =>
-    fetchFlipkartMinutesPrice(item, ctx)
-  );
+  fetchPriceForItemWithCacheAndLimit("flipkart_minutes", item, ctx, async () => {
+    const result = await fetchFlipkartMinutesPrice(item, ctx);
+    if (result.available && result.productName) {
+      result.productUrl = buildSearchUrl("flipkart_minutes", smartSearchQuery(result.productName)) ?? undefined;
+    }
+    return result;
+  });
 
 export const flipkartMinutesConnector: PlatformConnector = {
   info: {

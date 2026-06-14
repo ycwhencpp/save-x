@@ -3,6 +3,7 @@ import express from "express";
 import { connectors, resolveConnectors } from "../connectors/index.js";
 import { resolveZeptoStores } from "../connectors/zepto.js";
 import { resolveLocationForCompare } from "../lib/compareLocation.js";
+import { applyQuantityPricingDetails } from "../lib/quantityPricing.js";
 const router = express.Router();
 const platformIds = Object.keys(connectors);
 const isPlatformId = (value) => typeof value === "string" && platformIds.includes(value);
@@ -24,8 +25,14 @@ const withZeptoStoreSnapshot = async (base, platforms) => {
     if (base.zeptoStoreSnapshot) {
         return base;
     }
-    const stores = await resolveZeptoStores(base);
-    return { ...base, zeptoStoreSnapshot: stores };
+    try {
+        const stores = await resolveZeptoStores(base);
+        return { ...base, zeptoStoreSnapshot: stores };
+    }
+    catch (error) {
+        console.warn("[price] zepto store snapshot failed, continuing without snapshot:", error instanceof Error ? error.message : error);
+        return base;
+    }
 };
 const buildTotals = (platform, prices) => {
     const availablePrices = prices.filter((price) => price.available && price.price !== null);
@@ -47,147 +54,172 @@ router.get("/platforms", (_req, res) => {
     res.json({ platforms });
 });
 router.post("/compare", async (req, res) => {
-    const body = (req.body ?? {});
-    const items = normalizeItems(Array.isArray(body.items) ? body.items : []);
-    const platforms = Array.isArray(body.platforms)
-        ? body.platforms.filter(isPlatformId)
-        : platformIds;
-    if (items.length === 0) {
-        res.status(400).json({ error: "Provide at least one cart item." });
-        return;
-    }
-    if (platforms.length === 0) {
-        res.status(400).json({ error: "Select at least one platform." });
-        return;
-    }
-    const resolved = await resolveLocationForCompare(body.location);
-    if (!resolved.ok) {
-        res.status(resolved.status).json({ error: resolved.error });
-        return;
-    }
-    const location = resolved.location;
-    const clientRaw = body.clientDeviceId;
-    const clientDeviceId = typeof clientRaw === "string" && clientRaw.trim().length > 0
-        ? clientRaw.trim()
-        : randomUUID();
-    let compareContext = {
-        location,
-        clientDeviceId
-    };
-    compareContext = await withZeptoStoreSnapshot(compareContext, platforms);
-    const selectedConnectors = resolveConnectors(platforms);
-    const priceEntries = await Promise.all(selectedConnectors.map(async (connector) => {
-        try {
-            const list = await connector.fetchPrices(items, compareContext);
-            return [connector.info.id, list];
-        }
-        catch (error) {
-            const message = error instanceof Error ? error.message : "Vendor price fetch failed";
-            const fallback = items.map((item) => ({
-                platform: connector.info.id,
-                available: false,
-                price: null,
-                currency: "INR",
-                productName: item.name,
-                reason: message
-            }));
-            return [connector.info.id, fallback];
-        }
-    }));
-    const prices = Object.fromEntries(priceEntries);
-    const totals = selectedConnectors.map((connector) => buildTotals(connector.info.id, prices[connector.info.id]));
-    const handoff = selectedConnectors.map((connector) => connector.buildHandoffLink(items));
-    const response = {
-        items,
-        prices,
-        totals,
-        handoff,
-        generatedAt: new Date().toISOString()
-    };
-    res.json(response);
-});
-router.post("/compare/stream", async (req, res) => {
-    const body = (req.body ?? {});
-    const items = normalizeItems(Array.isArray(body.items) ? body.items : []);
-    const platforms = Array.isArray(body.platforms)
-        ? body.platforms.filter(isPlatformId)
-        : platformIds;
-    if (items.length === 0) {
-        res.status(400).json({ error: "Provide at least one cart item." });
-        return;
-    }
-    if (platforms.length === 0) {
-        res.status(400).json({ error: "Select at least one platform." });
-        return;
-    }
-    const resolved = await resolveLocationForCompare(body.location);
-    if (!resolved.ok) {
-        res.status(resolved.status).json({ error: resolved.error });
-        return;
-    }
-    const location = resolved.location;
-    const clientRaw = body.clientDeviceId;
-    const clientDeviceId = typeof clientRaw === "string" && clientRaw.trim().length > 0
-        ? clientRaw.trim()
-        : randomUUID();
-    let compareContext = {
-        location,
-        clientDeviceId
-    };
-    compareContext = await withZeptoStoreSnapshot(compareContext, platforms);
-    const selectedConnectors = resolveConnectors(platforms);
-    res.status(200);
-    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
-    res.setHeader("Cache-Control", "no-cache, no-transform");
-    res.setHeader("Connection", "keep-alive");
-    res.setHeader("X-Accel-Buffering", "no");
-    const send = (event, data) => {
-        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    };
     try {
-        send("ready", {
-            items,
-            platforms: selectedConnectors.map((c) => c.info)
-        });
-        const priceByPlatform = new Map();
-        for (const c of selectedConnectors) {
-            priceByPlatform.set(c.info.id, new Map());
+        const body = (req.body ?? {});
+        const items = normalizeItems(Array.isArray(body.items) ? body.items : []);
+        const platforms = Array.isArray(body.platforms)
+            ? body.platforms.filter(isPlatformId)
+            : platformIds;
+        if (items.length === 0) {
+            res.status(400).json({ error: "Provide at least one cart item." });
+            return;
         }
-        const tasks = selectedConnectors.flatMap((connector) => items.map((item) => connector.fetchPriceForItem(item, compareContext).then((row) => {
-            priceByPlatform.get(connector.info.id).set(item.id, row);
-            send("price", {
-                platform: connector.info.id,
-                itemId: item.id,
-                row
-            });
-        })));
-        await Promise.allSettled(tasks);
-        const prices = Object.fromEntries(selectedConnectors.map((c) => {
-            const m = priceByPlatform.get(c.info.id);
-            const list = items.map((it) => m.get(it.id) ?? {
-                platform: c.info.id,
-                available: false,
-                price: null,
-                currency: "INR",
-                productName: it.name,
-                reason: "Vendor returned no price row for this cart line"
-            });
-            return [c.info.id, list];
+        if (platforms.length === 0) {
+            res.status(400).json({ error: "Select at least one platform." });
+            return;
+        }
+        const resolved = await resolveLocationForCompare(body.location);
+        if (!resolved.ok) {
+            res.status(resolved.status).json({ error: resolved.error });
+            return;
+        }
+        const location = resolved.location;
+        const clientRaw = body.clientDeviceId;
+        const clientDeviceId = typeof clientRaw === "string" && clientRaw.trim().length > 0
+            ? clientRaw.trim()
+            : randomUUID();
+        let compareContext = {
+            location,
+            clientDeviceId
+        };
+        compareContext = await withZeptoStoreSnapshot(compareContext, platforms);
+        const selectedConnectors = resolveConnectors(platforms);
+        const priceEntries = await Promise.all(selectedConnectors.map(async (connector) => {
+            try {
+                const list = await connector.fetchPrices(items, compareContext);
+                const withQuantityDetails = list.map((row, idx) => applyQuantityPricingDetails(items[idx], row));
+                return [connector.info.id, withQuantityDetails];
+            }
+            catch (error) {
+                const message = error instanceof Error ? error.message : "Vendor price fetch failed";
+                const fallback = items.map((item) => ({
+                    platform: connector.info.id,
+                    available: false,
+                    price: null,
+                    currency: "INR",
+                    productName: item.name,
+                    reason: message
+                }));
+                return [connector.info.id, fallback];
+            }
         }));
-        const totals = selectedConnectors.map((c) => buildTotals(c.info.id, prices[c.info.id]));
-        const handoff = selectedConnectors.map((c) => c.buildHandoffLink(items));
-        send("done", {
+        const prices = Object.fromEntries(priceEntries);
+        const totals = selectedConnectors.map((connector) => buildTotals(connector.info.id, prices[connector.info.id]));
+        const handoff = selectedConnectors.map((connector) => connector.buildHandoffLink(items));
+        const response = {
             items,
             prices,
             totals,
             handoff,
             generatedAt: new Date().toISOString()
-        });
+        };
+        res.json(response);
     }
     catch (error) {
-        const message = error instanceof Error ? error.message : "Compare stream failed";
-        send("error", { message });
+        console.error("[price] compare failed:", error instanceof Error ? error.message : error);
+        res.status(500).json({
+            error: "Failed to compare prices due to a temporary server issue."
+        });
     }
-    res.end();
+});
+router.post("/compare/stream", async (req, res) => {
+    try {
+        const body = (req.body ?? {});
+        const items = normalizeItems(Array.isArray(body.items) ? body.items : []);
+        const platforms = Array.isArray(body.platforms)
+            ? body.platforms.filter(isPlatformId)
+            : platformIds;
+        if (items.length === 0) {
+            res.status(400).json({ error: "Provide at least one cart item." });
+            return;
+        }
+        if (platforms.length === 0) {
+            res.status(400).json({ error: "Select at least one platform." });
+            return;
+        }
+        const resolved = await resolveLocationForCompare(body.location);
+        if (!resolved.ok) {
+            res.status(resolved.status).json({ error: resolved.error });
+            return;
+        }
+        const location = resolved.location;
+        const clientRaw = body.clientDeviceId;
+        const clientDeviceId = typeof clientRaw === "string" && clientRaw.trim().length > 0
+            ? clientRaw.trim()
+            : randomUUID();
+        let compareContext = {
+            location,
+            clientDeviceId
+        };
+        compareContext = await withZeptoStoreSnapshot(compareContext, platforms);
+        const selectedConnectors = resolveConnectors(platforms);
+        res.status(200);
+        res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("Connection", "keep-alive");
+        res.setHeader("X-Accel-Buffering", "no");
+        const send = (event, data) => {
+            res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        };
+        try {
+            send("ready", {
+                items,
+                platforms: selectedConnectors.map((c) => c.info)
+            });
+            const priceByPlatform = new Map();
+            for (const c of selectedConnectors) {
+                priceByPlatform.set(c.info.id, new Map());
+            }
+            const tasks = selectedConnectors.flatMap((connector) => items.map((item) => connector.fetchPriceForItem(item, compareContext).then((row) => {
+                const enriched = applyQuantityPricingDetails(item, row);
+                priceByPlatform.get(connector.info.id).set(item.id, enriched);
+                send("price", {
+                    platform: connector.info.id,
+                    itemId: item.id,
+                    row: enriched
+                });
+            })));
+            await Promise.allSettled(tasks);
+            const prices = Object.fromEntries(selectedConnectors.map((c) => {
+                const m = priceByPlatform.get(c.info.id);
+                const list = items.map((it) => m.get(it.id) ?? {
+                    platform: c.info.id,
+                    available: false,
+                    price: null,
+                    currency: "INR",
+                    productName: it.name,
+                    reason: "Vendor returned no price row for this cart line"
+                });
+                return [c.info.id, list];
+            }));
+            const totals = selectedConnectors.map((c) => buildTotals(c.info.id, prices[c.info.id]));
+            const handoff = selectedConnectors.map((c) => c.buildHandoffLink(items));
+            send("done", {
+                items,
+                prices,
+                totals,
+                handoff,
+                generatedAt: new Date().toISOString()
+            });
+        }
+        catch (error) {
+            const message = error instanceof Error ? error.message : "Compare stream failed";
+            send("error", { message });
+        }
+        res.end();
+    }
+    catch (error) {
+        console.error("[price] compare/stream failed:", error instanceof Error ? error.message : error);
+        if (!res.headersSent) {
+            res.status(500).json({
+                error: "Failed to start compare stream due to a temporary server issue."
+            });
+            return;
+        }
+        res.write(`event: error\ndata: ${JSON.stringify({
+            message: "Compare stream failed due to a temporary server issue."
+        })}\n\n`);
+        res.end();
+    }
 });
 export default router;
